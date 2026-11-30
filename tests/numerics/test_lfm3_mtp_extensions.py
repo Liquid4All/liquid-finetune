@@ -482,3 +482,16 @@ def test_atomic_writes_never_leave_a_partial_file(tmp_path, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         prepare._write_text_atomic(target, "new content")
     assert target.read_text() == "complete"
+
+
+def test_joint_warm_up_ignores_batches_without_mtp_targets(tiny_lfm3, tmp_path):
+    prepare_lfm3_mtp_checkpoint(str(tiny_lfm3), str(tmp_path / "joint"), mode="joint")
+    model = _load_mtp(tmp_path / "joint").train()
+    ids = torch.randint(0, 1000, (2, 16))
+    model(input_ids=ids, labels=torch.full_like(ids, -100))
+    assert getattr(model, "_mtp_loss_ema", None) is None  # still warming up
+    model(input_ids=ids, labels=ids)
+    ema = model._mtp_loss_ema
+    assert ema is not None and ema > 0
+    model(input_ids=ids, labels=torch.full_like(ids, -100))
+    assert model._mtp_loss_ema == ema  # an empty batch does not pull it toward 0

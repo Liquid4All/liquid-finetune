@@ -89,16 +89,27 @@ def _content_item(item, is_vlm: bool):
     return item
 
 
-def _open_images(turns: list[dict]) -> list[dict]:
-    """Load the images of one prompt (they are kept as paths until then)."""
+def _open_images(turns: list[dict], image_root: str | None = None) -> list[dict]:
+    """Load the images of one prompt (they are kept as paths until then).
+
+    Relative paths are joined to ``image_root``, as a training job's dataset ``image_root`` does.
+    """
     from PIL import Image
+
+    def path_of(item) -> str:
+        path = pathlib.PurePath(item["image"])
+        return (
+            str(pathlib.Path(image_root) / path)
+            if image_root and not path.is_absolute()
+            else str(path)
+        )
 
     opened = []
     for turn in turns:
         content = turn["content"]
         if isinstance(content, list):
             content = [
-                {**item, "image": Image.open(item["image"]).convert("RGB")}
+                {**item, "image": Image.open(path_of(item)).convert("RGB")}
                 if item.get("type") == "image"
                 else item
                 for item in content
@@ -107,9 +118,11 @@ def _open_images(turns: list[dict]) -> list[dict]:
     return opened
 
 
-def _encode(processor, turns, is_vlm: bool, device: str) -> dict:
+def _encode(
+    processor, turns, is_vlm: bool, device: str, image_root: str | None = None
+) -> dict:
     if is_vlm:
-        turns = _open_images(turns)
+        turns = _open_images(turns, image_root)
     if not is_vlm and all(isinstance(t["content"], list) for t in turns):
         turns = [
             {
@@ -171,6 +184,7 @@ def evaluate_mtp(
     num_samples: int = 64,
     max_new_tokens: int = 256,
     num_draft_tokens: int | None = None,
+    image_root: str | None = None,
     device: str | None = None,
 ) -> dict:
     device = device or default_device()
@@ -184,7 +198,7 @@ def evaluate_mtp(
     num_drafts = num_draft_tokens if num_draft_tokens is not None else available
     runs = []
     for turns in _prompts(dataset, subset, split, num_samples, is_vlm):
-        inputs = _encode(processor, turns, is_vlm, device)
+        inputs = _encode(processor, turns, is_vlm, device, image_root)
         runs.append(_drafts(model, inputs, max_new_tokens, num_drafts))
     report = {"checkpoint": checkpoint, "prompts": len(runs), "drafts": {}}
     for n in range(1, num_drafts + 1):
@@ -218,6 +232,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--num-samples", type=int, default=64)
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument("--num-draft-tokens", type=draft_count_arg, default=None)
+    parser.add_argument(
+        "--image-root",
+        default=None,
+        help="Prefix for relative image paths (a job's dataset `image_root`)",
+    )
     parser.add_argument("--output", default=None, help="Write the report as JSON")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -229,6 +248,7 @@ def main(argv: list[str] | None = None) -> None:
         num_samples=args.num_samples,
         max_new_tokens=args.max_new_tokens,
         num_draft_tokens=args.num_draft_tokens,
+        image_root=args.image_root,
     )
     print(
         f"{'drafts':>6} {'tokens/step':>12} {'accepted/step':>14}  acceptance by depth"

@@ -28,3 +28,17 @@ def test_vlm_loading_applies_model_config_overrides(monkeypatch):
     )
     model_loading.load_vlm_model("org/vlm", model_config={"mtp_soft": True})
     assert calls["model"]["config"] is config and config.mtp_soft is True
+
+
+def test_vlm_loading_keeps_lfm_word_embeddings_tied(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(
+        model_loading.AutoConfig,
+        "from_pretrained",
+        lambda *a, **k: SimpleNamespace(model_type="lfm3_vl"),
+    )
+    with pytest.raises(ValueError, match="tied word embeddings"):
+        model_loading.load_vlm_model(
+            "org/vlm", model_config={"tie_word_embeddings": False}
+        )

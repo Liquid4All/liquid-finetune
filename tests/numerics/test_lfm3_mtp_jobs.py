@@ -137,3 +137,20 @@ def test_evaluator_loads_images_one_prompt_at_a_time(tmp_path):
     assert turns[0]["content"][0]["image"] == str(
         path
     )  # the source prompt is unchanged
+
+
+def test_evaluator_joins_relative_image_paths_to_the_image_root(tmp_path):
+    from PIL import Image
+
+    from liquid_finetune.models.lfm3_mtp.evaluate import _open_images
+
+    (tmp_path / "pics").mkdir()
+    Image.new("RGB", (8, 8)).save(tmp_path / "pics" / "a.png")
+    Image.new("RGB", (8, 8)).save(tmp_path / "abs.png")
+
+    def first_image(path, root):
+        turns = [{"role": "user", "content": [{"type": "image", "image": str(path)}]}]
+        return _open_images(turns, root)[0]["content"][0]["image"]
+
+    assert first_image("pics/a.png", str(tmp_path)).size == (8, 8)
+    assert first_image(tmp_path / "abs.png", str(tmp_path / "elsewhere")).size == (8, 8)

@@ -399,8 +399,11 @@ class Lfm3MTPMixin:
             if torch.distributed.is_available() and torch.distributed.is_initialized():
                 # Every rank must open the warm-up gate on the same step: track the loss of the whole group.
                 torch.distributed.all_reduce(stats)
-            cur = float(stats[0]) / max(1.0, float(stats[1]))
-            self._mtp_loss_ema = cur if ema is None else 0.9 * ema + 0.1 * cur
+            if (
+                stats[1] > 0
+            ):  # a batch without MTP targets says nothing about how well the head trains
+                cur = float(stats[0]) / float(stats[1])
+                self._mtp_loss_ema = cur if ema is None else 0.9 * ema + 0.1 * cur
         # HF semantics: with num_items_in_batch (global supervised-token count) divide by it (the Trainer then rescales
         # for the data-parallel average); without it, a per-batch token mean.
         denom = _loss_denominator(num_items, mtp_n, h.device)

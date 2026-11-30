@@ -318,10 +318,11 @@ def load_vlm_model(
     logger.info(f"Loading VLM: {model_id}")
 
     config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
-    for key, value in (model_config or {}).items():
+    overrides = normalize_model_config_overrides(config, model_config)
+    for key, value in overrides.items():
         setattr(config, key, value)
-    if model_config:
-        logger.info(f"Applied model config overrides: {list(model_config)}")
+    if overrides:
+        logger.info(f"Applied model config overrides: {list(overrides)}")
     model_type = getattr(config, "model_type", "")
     processor_kwargs = {"trust_remote_code": True}
     if model_type == "lfm3_vl":
