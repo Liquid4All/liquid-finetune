@@ -13,8 +13,10 @@ def test_acceptance_simulation_counts_the_longest_correct_draft_prefix():
     drafts = [tokens[2:] + [0, 0], [0, 0, 0, 0, 0, 0, 0, 0]]
     drafts[1][1] = tokens[4]
     assert _accepted_per_step(tokens, drafts, 2, 1) == [1, 1, 1]
-    # t=1: emits x2, accepts x3 (d1) and x4 (d2) -> t=4: x5 + x6 (d1) -> t=6: x7
-    assert _accepted_per_step(tokens, drafts, 2, 2) == [2, 1, 0]
+    # t=1: emits x2, accepts x3 (d1) and x4 (d2) -> t=4: x5 + x6 (d1); the window at t=6 would
+    # reach past the end of the continuation, so it is not scored
+    assert _accepted_per_step(tokens, drafts, 2, 2) == [2, 1]
+    assert _accepted_per_step(tokens, drafts, 2, 7) == []  # no complete window
 
 
 def test_job_config_mtp_section_is_validated():

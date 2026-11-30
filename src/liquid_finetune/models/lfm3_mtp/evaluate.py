@@ -161,13 +161,16 @@ def _drafts(model, inputs: dict, max_new_tokens: int, num_drafts: int):
 
 
 def _accepted_per_step(tokens, drafts, prompt_len: int, n: int) -> list[int]:
-    """Greedy speculative decoding with the first ``n`` modules: accepted drafts per verifier step."""
+    """Greedy speculative decoding with the first ``n`` modules: accepted drafts per verifier step.
+
+    Only steps whose whole draft window lies inside the continuation are scored; a window cut short by
+    the generation limit says nothing about the draft quality.
+    """
     lengths, t = [], prompt_len - 1  # the verifier's next step emits x_{t+1}
-    while t + 1 < len(tokens):
+    while t + n + 1 < len(tokens):
         accepted = 0
         for depth in range(1, n + 1):
-            target = t + depth + 1
-            if target >= len(tokens) or drafts[depth - 1][t] != tokens[target]:
+            if drafts[depth - 1][t] != tokens[t + depth + 1]:
                 break
             accepted = depth
         lengths.append(accepted)
@@ -204,7 +207,9 @@ def evaluate_mtp(
     for n in range(1, num_drafts + 1):
         lengths = [a for run in runs for a in _accepted_per_step(*run, n)]
         if not lengths:
-            raise ValueError("No tokens were generated")
+            raise ValueError(
+                f"No complete draft window with {n} draft(s): raise --max-new-tokens"
+            )
         reached = [
             sum(a >= d for a in lengths) for d in range(n + 1)
         ]  # reached[0] = steps
