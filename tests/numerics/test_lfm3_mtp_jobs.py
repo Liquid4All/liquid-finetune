@@ -74,6 +74,18 @@ def test_a_start_point_is_reused_only_for_identical_settings(tmp_path):
     assert not _matches(start, request)
 
 
+@pytest.mark.parametrize("damaged", ['{"request": {"sour', "", "[]", "null"])
+def test_a_damaged_manifest_means_the_start_point_is_rebuilt(tmp_path, damaged):
+    from liquid_finetune.models.lfm3_mtp.job_setup import _matches
+    from liquid_finetune.models.lfm3_mtp.prepare import MANIFEST_NAME
+
+    start = tmp_path / "mtp_start"
+    start.mkdir()
+    (start / "config.json").write_text("{}")
+    (start / MANIFEST_NAME).write_text(damaged)
+    assert not _matches(start, {"source": "LiquidAI/LFM3-1.7B"})
+
+
 def test_the_evaluator_uses_an_accelerator_only_when_there_is_one(monkeypatch):
     import torch
 

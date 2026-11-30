@@ -95,6 +95,13 @@ def _load_weights(model_dir: pathlib.Path) -> dict[str, torch.Tensor]:
     return state
 
 
+def _write_text_atomic(path: pathlib.Path, text: str) -> None:
+    """An interrupted write leaves the old file (or none), never a partial one."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
 def _save_weights(model_dir: pathlib.Path, state: dict[str, torch.Tensor]) -> None:
     """Write all weights as one ``model.safetensors``; the old shards go only once it is complete."""
     tmp = model_dir / "model.safetensors.tmp"
@@ -301,9 +308,11 @@ def _build_start_point(
     # Weights first, then the config and the manifest that mark the start point as complete.
     if added:
         _save_weights(out, state)
-    config_path.write_text(json.dumps(config, indent=2) + "\n")
-    (out / MANIFEST_NAME).write_text(
-        json.dumps({"request": request, "source_dir": str(source_dir)}, indent=2) + "\n"
+    _write_text_atomic(config_path, json.dumps(config, indent=2) + "\n")
+    _write_text_atomic(
+        out / MANIFEST_NAME,
+        json.dumps({"request": request, "source_dir": str(source_dir)}, indent=2)
+        + "\n",
     )
 
     summary = {

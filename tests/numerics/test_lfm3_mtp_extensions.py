@@ -444,3 +444,41 @@ def test_packed_draft_states_give_flash_attention_valid_document_boundaries(
     starts = [sum(lengths[:i]) for i in range(len(lengths))]
     assert cu_seqlens.tolist() == [s for s in starts if s < states] + [states]
     assert int(longest) <= states
+
+
+def test_joint_warm_up_follows_the_loss_of_the_whole_data_parallel_group(
+    tiny_lfm3, tmp_path, monkeypatch
+):
+    """Ranks see different batches; the gate must still open on the same step everywhere."""
+    prepare_lfm3_mtp_checkpoint(str(tiny_lfm3), str(tmp_path / "joint"), mode="joint")
+    model = _load_mtp(tmp_path / "joint").train()
+    ids = torch.randint(0, 1000, (2, 16))
+    local = []
+
+    def all_reduce(stats, *args, **kwargs):  # a second rank: 6.0 summed over 2 tokens
+        local.append(stats.clone())
+        stats += torch.tensor([6.0, 2.0])
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    model(input_ids=ids, labels=ids)
+    total, count = local[0].tolist()
+    assert model._mtp_loss_ema == pytest.approx((total + 6.0) / (count + 2.0))
+
+
+def test_atomic_writes_never_leave_a_partial_file(tmp_path, monkeypatch):
+    import os
+
+    from liquid_finetune.models.lfm3_mtp import prepare
+
+    target = tmp_path / "mtp_manifest.json"
+    prepare._write_text_atomic(target, "complete")
+    assert target.read_text() == "complete"
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "replace", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        prepare._write_text_atomic(target, "new content")
+    assert target.read_text() == "complete"

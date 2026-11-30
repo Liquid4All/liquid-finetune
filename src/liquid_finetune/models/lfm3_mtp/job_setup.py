@@ -34,10 +34,20 @@ def _request(job_config: ResolvedJobConfig, mtp: dict) -> dict:
 
 
 def _matches(start: pathlib.Path, request: dict) -> bool:
+    """Whether ``start`` is a finished start point built with ``request``.
+
+    The start point lives in the job's output directory, so it is reused when that directory is, i.e. on a
+    resume, and then it has to stay the backbone the saved heads were trained against, even if the Hub
+    default revision has moved on. Pin ``revision`` through ``liquid-prepare-mtp`` to choose one.
+    """
     manifest = start / MANIFEST_NAME
     if not manifest.is_file() or not (start / "config.json").is_file():
         return False
-    return json.loads(manifest.read_text()).get("request") == request
+    try:
+        saved = json.loads(manifest.read_text())
+    except (OSError, ValueError):  # unreadable or damaged: rebuild
+        return False
+    return isinstance(saved, dict) and saved.get("request") == request
 
 
 def prepare_mtp_job(job_config: ResolvedJobConfig) -> ResolvedJobConfig:

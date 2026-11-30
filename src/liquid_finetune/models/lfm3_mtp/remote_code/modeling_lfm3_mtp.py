@@ -395,7 +395,11 @@ class Lfm3MTPMixin:
         mtp_targets = _shifted_targets(labels, position_ids, attention_mask, 2)
         mtp_sum, mtp_n = chunked_ce(z[:, :-1], mtp_targets, W.detach() if detach else W)
         if self.training and not train_only:
-            cur = float(mtp_sum.detach()) / max(1, int(mtp_n))
+            stats = torch.stack([mtp_sum.detach().float(), mtp_n.detach().float()])
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                # Every rank must open the warm-up gate on the same step: track the loss of the whole group.
+                torch.distributed.all_reduce(stats)
+            cur = float(stats[0]) / max(1.0, float(stats[1]))
             self._mtp_loss_ema = cur if ema is None else 0.9 * ema + 0.1 * cur
         # HF semantics: with num_items_in_batch (global supervised-token count) divide by it (the Trainer then rescales
         # for the data-parallel average); without it, a per-batch token mean.
