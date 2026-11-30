@@ -306,13 +306,23 @@ def load_vlm_model(
     min_image_tokens: int | None = None,
     max_image_tokens: int | None = None,
     do_image_splitting: bool = True,
+    model_config: dict | None = None,
 ) -> tuple[AutoModelForImageTextToText, AutoProcessor]:
-    """Load a VLM model from the Hugging Face Hub or from a local path."""
+    """Load a VLM model from the Hugging Face Hub or from a local path.
+
+    ``model_config`` overrides top-level config keys before loading, as for
+    text models (e.g. ``mtp_soft`` on an MTP checkpoint).
+    """
 
     model_id = _resolve_model_id(model_name)
     logger.info(f"Loading VLM: {model_id}")
 
     config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
+    overrides = normalize_model_config_overrides(config, model_config)
+    for key, value in overrides.items():
+        setattr(config, key, value)
+    if overrides:
+        logger.info(f"Applied model config overrides: {list(overrides)}")
     model_type = getattr(config, "model_type", "")
     processor_kwargs = {"trust_remote_code": True}
     if model_type == "lfm3_vl":
