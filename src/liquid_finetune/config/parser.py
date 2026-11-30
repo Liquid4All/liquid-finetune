@@ -11,7 +11,6 @@ from peft import LoraConfig
 from pydantic import ValidationError
 
 from liquid_finetune import LIQUID_FINETUNE_DIR
-from liquid_finetune.checkpointing.model_info import is_moe_model_from_name
 from liquid_finetune.config.job_config import (
     DatasetConfig,
     EvalRunConfig,
@@ -22,6 +21,7 @@ from liquid_finetune.config.job_config import (
 )
 from liquid_finetune.data_loading.dataset_loader import DatasetLoader
 from liquid_finetune.training.default_configs import PEFT_DEFAULTS, TRAINING_DEFAULTS
+from liquid_finetune.training.types import objective_name
 
 logger = logging.getLogger(__name__)
 
@@ -236,23 +236,6 @@ def parse_eval_config(config_input: str | pathlib.Path) -> EvalRunConfig:
         raise ValueError(f"Invalid eval config: {e}") from e
 
 
-def _resolve_training_type(
-    raw_training_type: str,
-    model_name: str,
-    train_config_dict: dict[str, Any],
-) -> str:
-    if raw_training_type not in ("sft", "dpo"):
-        return raw_training_type
-    if not is_moe_model_from_name(model_name):
-        return raw_training_type
-
-    base_config = train_config_dict.get("extends") or train_config_dict.get("base")
-    uses_moe_config = isinstance(base_config, str) and base_config.startswith("MOE_")
-    if uses_moe_config or "moe_training" in train_config_dict:
-        return f"moe_{raw_training_type}"
-    return raw_training_type
-
-
 def _build_dataset_loader(
     dataset_cfg: DatasetConfig,
     *,
@@ -298,6 +281,7 @@ def _build_dataset_loader(
         dataset_path=effective_train_path,
         dataset_type=ds_type,
         model_name=model_name,
+        revision=dataset_cfg.revision,
         limit=dataset_cfg.limit,
         split=train_split,
         test_size=test_size,
@@ -342,6 +326,22 @@ def _build_training_defaults(
         {k: v for k, v in train_config_dict.items() if v is not None}
     )
     return _ResolvedConfigValue(resolved_train_config), train_config_dict
+
+
+def resolve_training_config(
+    job_config: JobConfig,
+) -> tuple[str, _ResolvedConfigValue, dict[str, Any]]:
+    train_config = job_config.training_config.model_dump(exclude_none=True)
+    training_type = job_config.training_type
+    profile_type = training_type
+    if (
+        training_type in ("sft", "dpo", "grpo")
+        and job_config.dataset.type == f"vlm_{training_type}"
+    ):
+        profile_type = job_config.dataset.type
+    resolved, overrides = _build_training_defaults(train_config, profile_type)
+    resolved.value["training_type"] = training_type
+    return training_type, resolved, overrides
 
 
 def _build_peft_defaults(peft_dict: dict[str, Any] | None):
@@ -490,15 +490,8 @@ def materialize_job_config(job_config: JobConfig) -> ResolvedJobConfig:
         model_name=model_name,
     )
 
-    train_config_dict = job_config.training_config.model_dump(exclude_none=True)
-    training_type = _resolve_training_type(
-        job_config.training_type,
-        model_name,
-        train_config_dict,
-    )
-    final_training_config, train_config_overrides = _build_training_defaults(
-        train_config_dict,
-        training_type,
+    training_type, final_training_config, train_config_overrides = (
+        resolve_training_config(job_config)
     )
     final_train_values = final_training_config.value
     final_train_values["chat_template_path"] = _resolve_local_path(
@@ -545,7 +538,7 @@ def materialize_job_config(job_config: JobConfig) -> ResolvedJobConfig:
     # eval_strategy="no" keeps the full dataset. (grpo gets 0.01 at load.)
     if (
         not dataset.has_eval_dataset()
-        and training_type not in ("grpo", "vlm_grpo")
+        and objective_name(training_type) != "grpo"
         and final_train_values.get("eval_strategy", "no") != "no"
     ):
         dataset.test_size = 0.2
@@ -575,7 +568,6 @@ def materialize_job_config(job_config: JobConfig) -> ResolvedJobConfig:
     _validate_parallelism_config(
         final_train_values,
         training_type,
-        model_name,
     )
 
     return ResolvedJobConfig(
@@ -644,20 +636,21 @@ def normalized_job_config_dict(
 def _validate_parallelism_config(
     training_config: dict[str, Any],
     training_type: str,
-    model_name: str,
 ) -> None:
+    if (training_config.get("tensor_parallel_size", 1) or 1) > 1:
+        raise ValueError(
+            "tensor_parallel_size > 1 is not implemented for training; "
+            "use data/FSDP/expert parallelism"
+        )
     if (training_config.get("context_parallel_size", 1) or 1) > 1:
-        raise ValueError("context_parallel_size is not supported in the EP-only branch")
+        raise ValueError("context_parallel_size > 1 is not implemented for training")
 
     moe_config = training_config.get("moe_training", {})
     if not moe_config:
         return
 
-    effective_training_type = training_type
-    if training_type in ("sft", "dpo") and is_moe_model_from_name(model_name):
-        effective_training_type = f"moe_{training_type}"
-
-    if effective_training_type in ("moe_sft", "moe_dpo"):
+    objective = objective_name(training_type)
+    if objective in ("sft", "dpo"):
         # EP forward path ignores capacity dropping; reject for both so it isn't a silent no-op.
         capacity_factor = moe_config.get("capacity_factor")
         token_drop_policy = moe_config.get("token_drop_policy")
@@ -671,10 +664,9 @@ def _validate_parallelism_config(
     if ep_size <= 1:
         return
 
-    if effective_training_type not in ("moe_sft", "moe_dpo"):
+    if objective not in ("sft", "dpo"):
         raise ValueError(
-            f"expert_parallel_size={ep_size} requires training_type 'moe_sft' or 'moe_dpo', "
-            f"got '{training_type}'"
+            f"expert_parallel_size={ep_size} requires SFT or DPO, got '{training_type}'"
         )
 
     if ep_size & (ep_size - 1) != 0:

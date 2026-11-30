@@ -1,0 +1,43 @@
+project_name: "e2e_grpo_server"
+model_name: "LFM2-1.2B"
+training_type: "grpo"
+
+dataset:
+  path: "trl-lib/DeepMath-103K"
+  type: "grpo"
+  limit: 16
+
+rewards:
+  funcs:
+    - "./rewards/length.py::length_reward"
+  weights: [1.0]
+
+grpo_rollout:
+  server_gpus: 1
+  training_gpus: 1
+  tensor_parallel_size: 1
+  dtype: "bfloat16"
+  gpu_memory_utilization: 0.5
+  max_model_len: 1024
+
+training_config:
+  extends: "DEFAULT_GRPO"
+  max_steps: 4
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 1
+  steps_per_generation: 2
+  learning_rate: 1e-6
+  num_generations: 2
+  max_completion_length: 16
+  mask_truncated_completions: false
+  save_strategy: "no"
+  eval_strategy: "no"
+  logging_steps: 1
+  seed: 42
+  data_seed: 42
+  vllm_mode: "server"
+  vllm_server_host: "auto"
+  vllm_server_port: 8000
+
+peft_config:
+  use_peft: false

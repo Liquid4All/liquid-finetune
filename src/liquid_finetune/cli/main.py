@@ -1,8 +1,28 @@
 import argparse
+import json
 import pathlib
 import sys
+import time
 
 import yaml
+
+
+def _print_help() -> None:
+    print(
+        """usage: lft <config.yaml> | lft COMMAND [OPTIONS]
+
+Hardware-agnostic training, evaluation, and inference for Liquid models.
+
+commands:
+  run CONFIG       Run a training config
+  plan CONFIG      Resolve the launcher, devices, and parallelism
+  doctor           Inspect accelerator and dependency compatibility
+  eval CONFIG      Run standalone evaluation
+  serve CONFIG     Launch an inference engine
+  slurm CONFIG     Generate a Slurm submission script
+  env              Inspect or manage accelerator environments
+"""
+    )
 
 
 def _load_config_dict(config_path: pathlib.Path) -> dict:
@@ -94,14 +114,94 @@ def _run_standalone_eval(config_path_arg: str | None, output_path_arg: str | Non
     print(yaml.safe_dump(results, sort_keys=True))
 
 
+def _doctor(args: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Inspect the current LFT runtime")
+    parser.add_argument("--target", choices=None)
+    parser.add_argument("--json", action="store_true")
+    parsed = parser.parse_args(args)
+
+    from liquid_finetune.distribution.plan import (
+        TARGET_PROFILES,
+        probe_runtime,
+        validate_runtime_profile,
+    )
+
+    if parsed.target and parsed.target not in TARGET_PROFILES:
+        parser.error(
+            f"unknown target {parsed.target!r}; available: {sorted(TARGET_PROFILES)}"
+        )
+    facts = probe_runtime()
+    errors = validate_runtime_profile(facts, parsed.target) if parsed.target else []
+    result = {"runtime": facts, "compatible": not errors, "errors": errors}
+    print(json.dumps(result, indent=2) if parsed.json else yaml.safe_dump(result))
+    return 1 if errors else 0
+
+
+def _print_plan(args: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Resolve an LFT execution plan")
+    parser.add_argument("config_path", help="Path to YAML job config file")
+    parser.add_argument("--target")
+    parser.add_argument("--json", action="store_true")
+    parsed = parser.parse_args(args)
+
+    from liquid_finetune.config.parser import parse_job_config
+    from liquid_finetune.distribution.plan import probe_runtime, resolve_execution
+
+    config = parse_job_config(parsed.config_path)
+    facts = probe_runtime()
+    runtime_info = (
+        None if parsed.target else facts if facts["accelerator_count"] else None
+    )
+    try:
+        plan = resolve_execution(config, runtime_info, target=parsed.target)
+    except ValueError as exc:
+        parser.error(str(exc))
+    result = plan.to_dict()
+    if runtime_info is not None:
+        result["runtime"] = facts
+    print(json.dumps(result, indent=2) if parsed.json else yaml.safe_dump(result))
+    return 0
+
+
+def _serve(args: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Launch an inference engine")
+    parser.add_argument("config_path", help="Path to YAML eval/engine config")
+    parser.add_argument("--placement", choices=["local", "ray"], default="local")
+    parsed = parser.parse_args(args)
+
+    from liquid_finetune.config.parser import parse_eval_config
+    from liquid_finetune.inference import launch_engine
+
+    config = parse_eval_config(parsed.config_path)
+    if config.backend.type == "hf":
+        parser.error("serve requires a server backend; use vllm, sglang, or llama_cpp")
+    handle = launch_engine(
+        config.model_ref,
+        config.backend,
+        placement=parsed.placement,
+        modality=config.modality,
+    )
+    print(f"{handle.backend} serving {handle.model} at {handle.base_url}")
+    if config.backend.base_url:
+        handle.stop()
+        return 0
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        handle.stop()
+
+
 def _assert_local_cuda_available() -> None:
     try:
         import torch
 
         if not torch.cuda.is_available():
-            raise RuntimeError("CUDA not available")
+            raise RuntimeError("GPU accelerator not available")
     except (ImportError, RuntimeError):
-        print("Local training requires GPU dependencies and CUDA.")
+        print("Local training requires a supported GPU accelerator.")
         print(
             "For remote execution, add a 'modal:' or 'slurm:' section to your config."
         )
@@ -125,9 +225,9 @@ def run_config(config_path, *, output_path: str | pathlib.Path | None = None):
 
     This is the programmatic equivalent of `liquid-finetune <config>`. Training
     configs keep the same backend dispatch behavior: configs with `slurm`,
-    `kuberay`, or `modal` sections submit remotely; other training configs
-    launch local Ray training. Eval-only configs run benchmarks without
-    starting training.
+    `kuberay`, or `modal` sections submit remotely; other training configs run
+    directly on one GPU or through Ray when the resolved plan requires it.
+    Eval-only configs run benchmarks without starting training.
     """
     from liquid_finetune.config import EvalRunConfig, JobConfig
     from liquid_finetune.config.parser import (
@@ -181,15 +281,15 @@ def run_config(config_path, *, output_path: str | pathlib.Path | None = None):
 
             return _run_eval_config(eval_config, output_path=output_path)
 
-    _assert_local_cuda_available()
-
     # Heavy imports deferred to here to keep remote-submit codepaths fast.
     from liquid_finetune.data_loading.dataset_loader import DatasetLoader
-    from liquid_finetune.distribution.local_trainer import (
-        local_trainer,
-        should_use_local,
+    from liquid_finetune.distribution.local_trainer import local_trainer
+    from liquid_finetune.distribution.plan import (
+        probe_runtime,
+        resolve_execution,
+        write_run_manifest,
     )
-    from liquid_finetune.distribution.ray_trainer import ray_trainer
+    from liquid_finetune.distribution.ray_runtime import get_requested_ray_address
     from liquid_finetune.training.utils.logging import setup_training_environment
 
     setup_training_environment()
@@ -211,16 +311,42 @@ def run_config(config_path, *, output_path: str | pathlib.Path | None = None):
     except Exception as e:
         raise ValueError(f"Issue parsing configuration: {e}") from e
 
-    trainer = local_trainer if should_use_local(job_config_dict) else ray_trainer
-    return trainer(job_config_dict)
+    ray_address = get_requested_ray_address(job_config_dict.get("ray_config"))
+    runtime_info = None if ray_address else probe_runtime()
+    if runtime_info is not None and runtime_info["accelerator_count"] < 1:
+        _assert_local_cuda_available()
+    plan = resolve_execution(job_config_dict, runtime_info)
+    write_run_manifest(
+        job_config_dict["training_config"]["output_dir"],
+        plan=plan,
+        runtime_info=runtime_info,
+        original_config=parsed_job,
+    )
+    job_config_dict["_execution_plan"] = plan.to_dict()
+    if plan.launcher == "local":
+        return local_trainer(job_config_dict)
+
+    from liquid_finetune.distribution.ray_trainer import ray_trainer
+
+    return ray_trainer(job_config_dict)
 
 
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] in {"-h", "--help"}:
+        _print_help()
+        return
+
     if len(sys.argv) > 1 and sys.argv[1] == "env":
         from liquid_finetune.cli.env import main as env_main
 
         sys.exit(env_main(sys.argv[2:]))
 
+    if len(sys.argv) > 1 and sys.argv[1] == "doctor":
+        sys.exit(_doctor(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "plan":
+        sys.exit(_print_plan(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "serve":
+        sys.exit(_serve(sys.argv[2:]))
     command, config_path_arg, output_dir_arg = _parse_cli_args()
 
     if command == "slurm":
@@ -235,6 +361,9 @@ def main() -> None:
         print("Usage: liquid-finetune <path_to_config.yaml>")
         print("   or: liquid-finetune slurm <path_to_config.yaml>")
         print("   or: liquid-finetune eval <path_to_eval_config.yaml>")
+        print("   or: liquid-finetune plan <path_to_config.yaml>")
+        print("   or: liquid-finetune doctor")
+        print("   or: liquid-finetune serve <path_to_eval_config.yaml>")
         print("   or: liquid-finetune env fa2-status")
         sys.exit(1)
 

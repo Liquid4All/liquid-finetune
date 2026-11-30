@@ -11,6 +11,8 @@ class VLMParameterParticipationMixin:
 
     def compute_loss(self, model, inputs, *args: Any, **kwargs: Any):
         result = super().compute_loss(model, inputs, *args, **kwargs)
+        if not getattr(self, "vlm_parameter_participation", True):
+            return result
         loss = result[0] if isinstance(result, tuple) else result
 
         zero = None

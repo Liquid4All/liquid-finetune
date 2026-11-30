@@ -11,7 +11,6 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     apply_activation_checkpointing,
     checkpoint_wrapper,
 )
-from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import (
     CPUOffloadPolicy,
     MixedPrecisionPolicy,
@@ -26,6 +25,8 @@ from torch.distributed._functional_collectives import (
 from liquid_finetune.quantization.qat.experts import (
     prepare_qat_experts,
 )
+from liquid_finetune.distribution.parallelism import create_device_mesh
+from liquid_finetune.distribution.plan import ExecutionPlan
 from liquid_finetune.training.moe_utils.memory_trace import write_memory_trace_event
 from liquid_finetune.training.moe_utils.losses import (
     InjectAuxLoss,
@@ -391,71 +392,22 @@ def _inject_ep_aux_losses(
     return selected_experts, routing_weights, router_probs
 
 
-def create_ep_mesh(
-    ep_size: int, num_experts: int
-) -> tuple[dict, "torch.distributed.device_mesh.DeviceMesh"]:
-    """Create EP process groups via a 2D DeviceMesh [dp, ep]."""
-    world_size = dist.get_world_size()
-    rank = dist.get_rank()
-
-    if world_size % ep_size != 0:
-        raise ValueError(
-            f"world_size ({world_size}) must be divisible by ep_size ({ep_size}). "
-            f"Got {world_size} GPUs with ep_size={ep_size}."
-        )
-    if num_experts % ep_size != 0:
-        raise ValueError(
-            f"num_experts ({num_experts}) must be divisible by ep_size ({ep_size}). "
-            "Each EP rank must hold an equal number of experts."
-        )
-
-    dp_size = world_size // ep_size
-    n_local_experts = num_experts // ep_size
-    dp_rank = rank // ep_size
-
-    mesh = init_device_mesh("cuda", (dp_size, ep_size), mesh_dim_names=("dp", "ep"))
-
-    ep_group = mesh["ep"].get_group()
-    ep_rank = dist.get_rank(ep_group)
-
-    local_expert_indices = list(
-        range(ep_rank * n_local_experts, (ep_rank + 1) * n_local_experts)
-    )
-
-    logger.info(
-        f"Parallelism: {world_size} GPUs = {dp_size} DP x {ep_size} EP "
-        f"({n_local_experts} of {num_experts} experts per rank)"
-    )
-    logger.debug(
-        f"Rank {rank}: dp={rank // ep_size} ep={ep_rank}/{ep_size} "
-        f"local experts {local_expert_indices}"
-    )
-
-    ep_config = {
-        "ep_group": ep_group,
-        "dp_rank": dp_rank,
-        "ep_rank": ep_rank,
-        "ep_size": ep_size,
-        "n_local_experts": n_local_experts,
-        "local_expert_indices": local_expert_indices,
-        "num_experts": num_experts,
-    }
-
-    return ep_config, mesh
-
-
 def create_dp_mesh() -> "torch.distributed.device_mesh.DeviceMesh":
     """Create a 1D DP mesh spanning the full world size."""
     world_size = dist.get_world_size()
-    rank = dist.get_rank()
-    mesh = init_device_mesh("cuda", (world_size,), mesh_dim_names=("dp",))
-    logger.info(
-        "Parallelism: %s GPUs = %s DP x 1 EP (rank=%s)",
-        world_size,
-        world_size,
-        rank,
+    plan = ExecutionPlan(
+        launcher="ray",
+        world_size=world_size,
+        data_parallel_size=world_size,
+        tensor_parallel_size=1,
+        context_parallel_size=1,
+        expert_parallel_size=1,
+        device="cuda",
+        dtype="bfloat16",
+        attention="sdpa",
+        kernels=("grouped_mm",),
     )
-    return mesh
+    return create_device_mesh(plan)
 
 
 def shard_experts(model: nn.Module, ep_config: dict) -> None:

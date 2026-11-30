@@ -43,12 +43,12 @@ def pytest_addoption(parser):
 def pytest_collection_modifyitems(config, items):
     e2e_items = [item for item in items if _is_e2e_item(item)]
     e2e_mode = os.environ.get("LIQUID_E2E_MODE")
+    e2e_platform = os.environ.get("LIQUID_E2E_PLATFORM")
     if e2e_items and len(e2e_items) > 1:
-        if not os.environ.get("SLURM_JOB_ID"):
+        if not os.environ.get("SLURM_JOB_ID") and e2e_platform != "modal":
             raise pytest.UsageError(
-                "The E2E suite must be submitted through SLURM. Run "
-                "tests/e2e/slurm/submit_e2e_tests.sh for the full suite, or "
-                "select one individual E2E test when debugging on a local GPU."
+                "The E2E suite must be submitted through the Slurm or Modal "
+                "launcher, or reduced to one individual test for local debugging."
             )
         if e2e_mode not in {"ray", "local"}:
             raise pytest.UsageError(
@@ -203,16 +203,15 @@ def run_local_e2e_training(
             materialize_job_config,
             parse_job_config,
         )
-        from liquid_finetune.distribution.local_trainer import (
-            local_trainer,
-            should_use_local,
-        )
+        from liquid_finetune.distribution.local_trainer import local_trainer
+        from liquid_finetune.distribution.plan import probe_runtime, resolve_execution
 
         job_config = materialize_job_config(parse_job_config(config_path))
         job_config_dict = job_config.to_dict()
         job_config_dict["training_config"]["max_steps"] = max_steps
-        assert should_use_local(job_config_dict), "Expected local single-GPU dispatch"
-        local_trainer(job_config_dict)
+        plan = resolve_execution(job_config_dict, probe_runtime())
+        assert plan.launcher == "local"
+        return local_trainer(job_config_dict, execution_plan=plan)
     finally:
         if previous_output_dir is None:
             os.environ.pop("OUTPUT_DIR", None)

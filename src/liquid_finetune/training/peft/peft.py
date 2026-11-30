@@ -14,6 +14,30 @@ from liquid_finetune.quantization.qat.metadata import (
 logger = logging.getLogger(__name__)
 
 
+def _merged_model_dir(
+    output_dir: str, run_name_template: str | None = None
+) -> pathlib.Path:
+    output_path = pathlib.Path(output_dir)
+
+    if run_name_template:
+        merged_name = run_name_template.replace("-lora_a-", "-lora_m-")
+        merged_name = re.sub(r"-e\d+(s\d+)?$", "", merged_name)
+    else:
+        merged_name = None
+        if output_path.exists():
+            for child in output_path.iterdir():
+                if child.is_dir() and "-lora_a-" in child.name:
+                    base = re.sub(r"-e\d+.*", "", child.name)
+                    merged_name = base.replace("-lora_a-", "-lora_m-")
+                    break
+
+        if not merged_name:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            merged_name = f"merged_model-{timestamp}"
+
+    return output_path / merged_name
+
+
 def apply_peft_to_model(
     model: PreTrainedModel, peft_config: LoraConfig
 ) -> PreTrainedModel:
@@ -41,27 +65,7 @@ def merge_and_save_peft_model(
     output_dir: str,
     run_name_template: str | None = None,
 ) -> None:
-    output_path = pathlib.Path(output_dir)
-
-    if run_name_template:
-        merged_name = run_name_template.replace("-lora_a-", "-lora_m-")
-        # Strip epoch/step suffix if present (e.g. -e1s100 or -e1)
-        merged_name = re.sub(r"-e\d+(s\d+)?$", "", merged_name)
-    else:
-        # Fallback: scan existing checkpoint dirs for a name to derive from
-        merged_name = None
-        if output_path.exists():
-            for child in output_path.iterdir():
-                if child.is_dir() and "-lora_a-" in child.name:
-                    base = re.sub(r"-e\d+.*", "", child.name)
-                    merged_name = base.replace("-lora_a-", "-lora_m-")
-                    break
-
-        if not merged_name:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            merged_name = f"merged_model-{timestamp}"
-
-    peft_model_dir = output_path / merged_name
+    peft_model_dir = _merged_model_dir(output_dir, run_name_template)
     peft_model_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"Merging and saving PEFT model to {peft_model_dir}")
@@ -71,4 +75,35 @@ def merge_and_save_peft_model(
     model.save_pretrained(str(peft_model_dir))
     tokenizer_or_processor.save_pretrained(str(peft_model_dir))
     if qat_config is not None:
+        write_qat_metadata(peft_model_dir, qat_config)
+
+
+def merge_and_save_distributed_peft_model(
+    model: PreTrainedModel,
+    trainer,
+    output_dir: str,
+    run_name_template: str | None = None,
+) -> None:
+    from liquid_finetune.checkpointing.manual_sharded import (
+        save_manual_sharded_model_export,
+    )
+
+    peft_model_dir = _merged_model_dir(output_dir, run_name_template)
+    logger.info("Merging distributed PEFT model for export to %s", peft_model_dir)
+    qat_config = find_qat_config(model)
+    model = model.merge_and_unload()
+    save_manual_sharded_model_export(
+        model=model,
+        accelerator=trainer.accelerator,
+        output_dir=str(peft_model_dir),
+        processing_class=trainer.processing_class,
+        data_collator=trainer.data_collator,
+        training_args=trainer.args,
+        ep_group=(
+            trainer.ep_config["ep_group"] if trainer.ep_config is not None else None
+        ),
+        checkpoint_staging_dir=getattr(trainer, "checkpoint_staging_dir", None),
+        export_metadata=trainer.get_manual_sharded_export_metadata(),
+    )
+    if trainer.is_world_process_zero() and qat_config is not None:
         write_qat_metadata(peft_model_dir, qat_config)

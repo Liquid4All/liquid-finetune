@@ -144,24 +144,32 @@ def main() -> int:
     # before giving up — the eval node is healthy, we just hit a transient.
     from liquid_finetune.evaluation.runner import (
         create_hf_backend,
-        create_vllm_backend,
         run_benchmarks_with_backend,
     )
+    from liquid_finetune.inference import launch_engine
     import time
 
     _MAX_VLLM_RETRIES = 3
     _RETRY_BACKOFF_S = 30
-    backend = None
+    handle = None
     for attempt in range(1, _MAX_VLLM_RETRIES + 1):
         try:
-            backend = create_vllm_backend(
+            handle = launch_engine(
                 str(args.checkpoint),
                 {
+                    "type": "vllm",
                     "tensor_parallel_size": args.tensor_parallel_size,
                     "dtype": args.dtype,
                     "gpu_memory_utilization": args.gpu_memory_utilization,
                     "max_model_len": args.max_model_len,
+                    "log_path": str(
+                        args.output_dir
+                        / "_async_eval"
+                        / "logs"
+                        / f"step_{args.trigger_step}.vllm.log"
+                    ),
                 },
+                modality=args.modality,
             )
             break
         except Exception as e:
@@ -186,6 +194,9 @@ def main() -> int:
             )
             time.sleep(_RETRY_BACKOFF_S)
 
+    assert handle is not None
+    backend = handle.client
+
     fallback_backend = None
 
     def fallback_factory():
@@ -205,7 +216,7 @@ def main() -> int:
         )
     finally:
         try:
-            backend.close()
+            handle.stop()
         except Exception:
             pass
         if fallback_backend is not None:

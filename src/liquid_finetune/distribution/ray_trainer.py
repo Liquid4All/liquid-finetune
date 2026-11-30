@@ -9,6 +9,7 @@ from liquid_finetune.distribution.ray_runtime import (
     get_requested_ray_address,
     normalize_uv_project_path,
     normalize_visible_devices,
+    patch_ray_rocm_torch_device_helpers,
     resolve_local_ray_num_cpus,
     resolve_local_object_store_memory,
     resolve_num_workers,
@@ -23,13 +24,12 @@ import ray.data
 from accelerate.utils import set_seed
 from ray.exceptions import RayTaskError
 from ray.runtime_env import RuntimeEnv
-from ray.train import CheckpointConfig, DataConfig, RunConfig
+from ray.train import CheckpointConfig, RunConfig
 from ray.train.torch import TorchConfig, TorchTrainer
 from ray.train.torch.config import _TorchBackend
 from torch import cuda
 
 from liquid_finetune import RUNTIME_DIR
-from liquid_finetune.checkpointing.model_info import is_moe_model_from_name
 from liquid_finetune.checkpointing.model_loading import (
     _resolve_model_id,
     load_tokenizer,
@@ -37,15 +37,20 @@ from liquid_finetune.checkpointing.model_loading import (
 from liquid_finetune.checkpointing.callback import hydrate_missing_ray_metrics
 from liquid_finetune.data_loading.dataset_loader import DatasetLoader
 from liquid_finetune.data_loading.ray_data_utils import create_ray_datasets
-from liquid_finetune.distribution.data_sharding import ExpertParallelDataConfig
+from liquid_finetune.distribution.data_sharding import (
+    BalancedDataConfig,
+    ExpertParallelDataConfig,
+)
 from liquid_finetune.distribution.distributed_configs import (
     strip_distributed_training_config,
 )
+from liquid_finetune.distribution.plan import ExecutionPlan, resolve_execution
+from liquid_finetune.distribution.runtime import ray_worker_main
 from liquid_finetune.distribution.vllm_server import (
-    launch_vllm_server,
     resolve_server_host,
     resolve_vllm_rollout_plan,
 )
+from liquid_finetune.inference import launch_engine
 from liquid_finetune.rl.judge import (
     build_judge_runtime_config,
     export_judge_runtime_config,
@@ -53,14 +58,35 @@ from liquid_finetune.rl.judge import (
     judge_needs_local_server,
 )
 from liquid_finetune.training import (
-    PRETOKENIZED_TRAINING_TYPES,
     TRAINING_DATASETS_TO_SPLIT,
-    TRAINING_LOOPS,
+    TRAINING_LOOP_TARGETS,
 )
+from liquid_finetune.training.types import objective_name, pretokenizes_text
 from liquid_finetune.training.utils.logging import print_next_steps_panel
 
 
 logger = logging.getLogger(__name__)
+
+
+class AcceleratorSafeTorchContext:
+    def __enter__(self):
+        normalize_visible_devices()
+        patch_ray_rocm_torch_device_helpers()
+        if cuda.is_available():
+            from ray.train.torch import get_device
+
+            device = get_device()
+            if device.type == "cuda":
+                cuda.set_device(device)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return False
+
+
+class AcceleratorSafeTorchConfig(TorchConfig):
+    @property
+    def train_func_context(self):
+        return AcceleratorSafeTorchContext
 
 
 class _ColocatedVLLMTorchBackend(_TorchBackend):
@@ -79,22 +105,47 @@ class _ColocatedVLLMTorchBackend(_TorchBackend):
 
 
 @dataclass
-class _ColocatedVLLMTorchConfig(TorchConfig):
+class _ColocatedVLLMTorchConfig(AcceleratorSafeTorchConfig):
     @property
     def backend_cls(self):
         return _ColocatedVLLMTorchBackend
 
 
-def ray_trainer(job_config: dict) -> None:
+def ray_trainer(job_config: dict, execution_plan=None):
+    server_handles = []
+    visibility = {
+        name: os.environ.get(name)
+        for name in (
+            "CUDA_VISIBLE_DEVICES",
+            "HIP_VISIBLE_DEVICES",
+            "ROCR_VISIBLE_DEVICES",
+        )
+    }
+    try:
+        return _ray_trainer(job_config, execution_plan, server_handles)
+    finally:
+        for handle in reversed(server_handles):
+            try:
+                handle.stop()
+            except Exception:
+                logger.exception("Failed to stop managed inference server")
+        try:
+            ray.shutdown()
+        except Exception:
+            logger.exception("Failed to shut down Ray runtime")
+        for name, value in visibility.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def _ray_trainer(job_config: dict, execution_plan, server_handles):
     """Driver entrypoint: prepare Ray/Data, then launch the per-worker train loop."""
     # ==== 1. Resolve runtime ====
     # Pick the train loop, connect to local/external Ray, and decide worker count.
     training_type = job_config["training_type"]
-
-    if training_type in ("sft", "dpo") and is_moe_model_from_name(
-        job_config["model_name"]
-    ):
-        training_type = f"moe_{training_type}"
+    objective = objective_name(training_type)
 
     output_dir = job_config["training_config"]["output_dir"]
 
@@ -107,12 +158,11 @@ def ray_trainer(job_config: dict) -> None:
     normalize_visible_devices()
     local_num_gpus = cuda.device_count()
     training_config = job_config["training_config"]
-    is_grpo = training_type in ("grpo", "vlm_grpo")
+    is_grpo = objective == "grpo"
     grpo_rollout_cfg = job_config.get("grpo_rollout") or {}
     rewards_cfg = job_config.get("rewards")
     judge_cfg = get_judge_config(rewards_cfg)
     rollout_plan = None
-    server_handles = []
 
     if is_grpo:
         rollout_plan = resolve_vllm_rollout_plan(
@@ -135,14 +185,23 @@ def ray_trainer(job_config: dict) -> None:
         if rollout_plan.launches_local_server:
             host = resolve_server_host(training_config.get("vllm_server_host"))
             port = int(training_config.get("vllm_server_port", 8000))
-            server_handle = launch_vllm_server(
-                model_id=_resolve_model_id(job_config["model_name"]),
-                vllm_gpu_ids=rollout_plan.server_gpu_ids,
-                grpo_rollout_cfg=grpo_rollout_cfg,
-                host="0.0.0.0",
-                port=port,
-                vllm_cuda_visible_devices=rollout_plan.server_cuda_visible_devices,
-                log_path=Path(output_dir) / "vllm_server.log",
+            model_id = _resolve_model_id(job_config["model_name"])
+            server_handle = launch_engine(
+                model_id,
+                {
+                    **grpo_rollout_cfg,
+                    "type": "trl",
+                    "host": "0.0.0.0",
+                    "port": port,
+                    "tensor_parallel_size": grpo_rollout_cfg.get(
+                        "tensor_parallel_size", len(rollout_plan.server_gpu_ids)
+                    ),
+                    "tokenizer": load_tokenizer(
+                        job_config["model_name"],
+                    ),
+                    "log_path": str(Path(output_dir) / "vllm_server.log"),
+                },
+                visible_devices=rollout_plan.server_cuda_visible_devices.split(","),
             )
             server_handles.append(server_handle)
             training_config["vllm_server_base_url"] = f"http://{host}:{port}"
@@ -158,18 +217,20 @@ def ray_trainer(job_config: dict) -> None:
             if rollout_plan.launches_local_judge:
                 host = resolve_server_host(judge_cfg.get("host"))
                 port = int(judge_cfg.get("port", 8001))
-                judge_handle = launch_vllm_server(
-                    model_id=model_id,
-                    vllm_gpu_ids=rollout_plan.judge_gpu_ids,
-                    grpo_rollout_cfg=_judge_server_config(
-                        grpo_rollout_cfg,
-                        judge_cfg,
-                        len(rollout_plan.judge_gpu_ids),
-                    ),
-                    host="0.0.0.0",
-                    port=port,
-                    vllm_cuda_visible_devices=rollout_plan.judge_cuda_visible_devices,
-                    log_path=Path(output_dir) / "judge_vllm_server.log",
+                judge_handle = launch_engine(
+                    model_id,
+                    {
+                        **_judge_server_config(
+                            grpo_rollout_cfg,
+                            judge_cfg,
+                            len(rollout_plan.judge_gpu_ids),
+                        ),
+                        "type": "vllm",
+                        "host": "0.0.0.0",
+                        "port": port,
+                        "log_path": str(Path(output_dir) / "judge_vllm_server.log"),
+                    },
+                    visible_devices=rollout_plan.judge_cuda_visible_devices.split(","),
                 )
                 server_handles.append(judge_handle)
                 judge_base_url = f"http://{host}:{port}"
@@ -244,26 +305,32 @@ def ray_trainer(job_config: dict) -> None:
         num_workers=num_workers,
     )
 
-    train_loop = TRAINING_LOOPS.get(training_type)
-    if train_loop is None:
+    if objective not in TRAINING_LOOP_TARGETS:
         raise ValueError(
             f"Invalid training type: {training_type}. "
-            f"Available: {list(TRAINING_LOOPS.keys())}"
+            f"Available: {list(TRAINING_LOOP_TARGETS)}"
         )
 
     print("[ray-trainer] Building Ray datasets", flush=True)
 
     # ==== 2. Build Ray datasets ====
-    # The driver validates/tokenizes/packs text data once. Ray shards those
-    # materialized datasets across workers when TorchTrainer starts.
+    # Ray validates and tokenizes text data before TorchTrainer shards it.
+    # DPO and unpacked SFT stay lazy; global BFD packing necessarily
+    # materializes the tokenized SFT corpus once.
     dataset_config = job_config["dataset"]
-    use_pretokenize = training_type in PRETOKENIZED_TRAINING_TYPES
+    dataset_type = job_config.get("dataset_type")
+    if isinstance(dataset_config, DatasetLoader):
+        dataset_type = dataset_config.dataset_type
+    elif dataset_type is None and training_type.startswith("vlm_"):
+        dataset_type = training_type
+    use_pretokenize = pretokenizes_text(training_type, dataset_type)
     tokenizer = None
     if use_pretokenize:
         tokenizer = load_tokenizer(
             job_config["model_name"],
             chat_template=training_config.get("chat_template"),
             chat_template_path=training_config.get("chat_template_path"),
+            trust_remote_code=bool(training_config.get("trust_remote_code", False)),
         )
 
     if isinstance(dataset_config, DatasetLoader):
@@ -289,9 +356,11 @@ def ray_trainer(job_config: dict) -> None:
     print("[ray-trainer] Ray datasets ready", flush=True)
 
     # ==== 3. Configure distributed training ====
-    # EP uses a custom Ray DataConfig so ranks in each EP group receive the same
-    # logical batch. Non-EP lets Ray split one shard per worker normally.
+    # EP ranks receive the same logical batch. All split datasets are padded by
+    # at most one row per shard so Ray does not silently drop remainders.
     train_loop_config = {
+        "training_type": objective,
+        "dataset_type": dataset_type,
         "model_name": job_config["model_name"],
         "job_name": job_config.get("job_name", "liquid-ft-run"),
         "train_config": training_config,
@@ -307,12 +376,14 @@ def ray_trainer(job_config: dict) -> None:
 
     moe_training = training_config.get("moe_training", {})
     ep_size = moe_training.get("expert_parallel_size", 1) or 1
-    ray_dataset_config = None
-    if training_type in ("moe_sft", "moe_dpo") and ep_size > 1:
+    if ep_size > 1:
         ray_dataset_config = ExpertParallelDataConfig(expert_parallel_size=ep_size)
-    elif training_type in TRAINING_DATASETS_TO_SPLIT:
-        ray_dataset_config = DataConfig(
-            datasets_to_split=list(TRAINING_DATASETS_TO_SPLIT[training_type])
+    else:
+        datasets_to_split = TRAINING_DATASETS_TO_SPLIT.get(objective, "all")
+        ray_dataset_config = BalancedDataConfig(
+            datasets_to_split=(
+                list(datasets_to_split) if datasets_to_split != "all" else "all"
+            )
         )
 
     resources_per_worker = None
@@ -359,6 +430,29 @@ def ray_trainer(job_config: dict) -> None:
             f"{train_loop_config['async_eval_server_url']}; training on {train_gpu_ids}"
         )
 
+    serialized_plan = job_config.get("_execution_plan")
+    plan = (
+        execution_plan
+        or (ExecutionPlan.from_dict(serialized_plan) if serialized_plan else None)
+        or resolve_execution(
+            {
+                **job_config,
+                "training_config": training_config,
+                "ray_config": {**(ray_config or {}), "num_workers": num_workers},
+            }
+        )
+    )
+    if plan.world_size != num_workers:
+        plan = resolve_execution(
+            {
+                **job_config,
+                "training_config": training_config,
+                "ray_config": {**(ray_config or {}), "num_workers": num_workers},
+            },
+            target=plan.target,
+        )
+    train_loop_config["_execution_plan"] = plan.to_dict()
+
     scale_config = build_scaling_config(
         ray_config,
         num_workers=num_workers,
@@ -384,16 +478,18 @@ def ray_trainer(job_config: dict) -> None:
         print(f"\nTraining on {num_workers} GPUs")
 
     # ==== 4. Launch workers ====
-    # Each Ray worker runs TRAINING_LOOPS[training_type] with NCCL initialized by
+    # Each Ray worker runs the selected training target with NCCL initialized by
     # Ray Train. Model loading, FSDP/EP wrapping, training, and saves happen there.
     uses_colocated_vllm = (
         is_grpo
         and training_config.get("use_vllm", True)
         and training_config.get("vllm_mode", "colocate") == "colocate"
     )
-    torch_config_cls = _ColocatedVLLMTorchConfig if uses_colocated_vllm else TorchConfig
+    torch_config_cls = (
+        _ColocatedVLLMTorchConfig if uses_colocated_vllm else AcceleratorSafeTorchConfig
+    )
     trainer = TorchTrainer(
-        train_loop_per_worker=train_loop,
+        train_loop_per_worker=ray_worker_main,
         train_loop_config=train_loop_config,
         scaling_config=scale_config,
         run_config=run_config,
@@ -404,19 +500,7 @@ def ray_trainer(job_config: dict) -> None:
 
     print("[ray-trainer] TorchTrainer constructed; starting fit", flush=True)
 
-    result = None
-    try:
-        result = trainer.fit()
-    finally:
-        for handle in reversed(server_handles):
-            handle.stop()
-
-        # Ensure failed pytest cases and repeated in-process launches do not
-        # inherit a stale local Ray runtime from the previous training attempt.
-        try:
-            ray.shutdown()
-        except Exception:
-            pass
+    result = trainer.fit()
 
     result = hydrate_missing_ray_metrics(result, output_dir)
 

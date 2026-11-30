@@ -5,7 +5,19 @@ from typing import Any, Iterable
 
 import torch
 
+from liquid_finetune.training.default_configs.vlm_sft_configs import (
+    DEFAULT_LR_MULTIPLIERS,
+)
+
 logger = logging.getLogger(__name__)
+
+
+def resolve_vlm_lr_multipliers(train_config: dict) -> dict[str, float]:
+    multipliers = dict(DEFAULT_LR_MULTIPLIERS)
+    multipliers.update(train_config.get("lr_multipliers", {}))
+    if "vision_encoder_lr_multiplier" in train_config:
+        multipliers["model.vision_tower"] = train_config["vision_encoder_lr_multiplier"]
+    return multipliers
 
 
 # === Freezing ===

@@ -19,6 +19,7 @@ MODEL_RUNTIME_EXCLUDED_KEYS = {
     "model_config",
     "chat_template",
     "chat_template_path",
+    "trust_remote_code",
     "adapter_path",
     "qat",
 }
@@ -43,6 +44,8 @@ VLM_RUNTIME_EXCLUDED_KEYS = {
     "freeze_vision_encoder",
 }
 
+RUNTIME_TRAINING_ARGUMENTS = frozenset({"group_by_length"})
+
 
 def filter_runtime_config_kwargs(
     config: dict[str, Any],
@@ -65,7 +68,11 @@ def filter_runtime_config_kwargs(
     ):
         filtered.setdefault("warmup_steps", filtered["warmup_ratio"])
         filtered.pop("warmup_ratio")
-    dropped = sorted(k for k in filtered if k not in valid_keys)
+    dropped = sorted(
+        k
+        for k in filtered
+        if k not in valid_keys and k not in RUNTIME_TRAINING_ARGUMENTS
+    )
     if dropped:
         logger.warning(
             "Dropping unrecognized %s config keys (possible typo): %s",
@@ -73,3 +80,11 @@ def filter_runtime_config_kwargs(
             dropped,
         )
     return {k: v for k, v in filtered.items() if k in valid_keys}, dropped
+
+
+def apply_runtime_training_args(args, config: dict[str, Any]):
+    """Attach LFT-owned Trainer options removed from upstream argument classes."""
+    for key in RUNTIME_TRAINING_ARGUMENTS:
+        if key in config:
+            setattr(args, key, config[key])
+    return args

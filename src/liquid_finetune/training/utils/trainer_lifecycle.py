@@ -31,8 +31,9 @@ def trainer_reached_planned_end(trainer) -> bool:
 
 def run_training_safely(trainer, **kwargs):
     """Run trainer.train() and suppress only post-target distributed teardown errors."""
+    result = None
     try:
-        trainer.train(**kwargs)
+        result = trainer.train(**kwargs)
         logger.info("Training completed successfully")
     except RuntimeError as e:
         error_msg = str(e).lower()
@@ -47,3 +48,5 @@ def run_training_safely(trainer, **kwargs):
             )
         else:
             raise
+
+    return result

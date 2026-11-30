@@ -11,7 +11,6 @@ from liquid_finetune.distribution.distributed_configs import (
 
 
 DEFAULT_DPO = {
-    "training_type": "dpo",
     "output_dir": DPO_OUTPUT_PATH,
     "num_train_epochs": 3,
     "per_device_train_batch_size": 8,
@@ -34,7 +33,6 @@ DEFAULT_DPO = {
 
 DEFAULT_VLM_DPO = {
     **DEFAULT_DPO,
-    "training_type": "vlm_dpo",
     "per_device_train_batch_size": 1,
     "group_by_length": False,
     "per_device_eval_batch_size": 1,
@@ -71,10 +69,8 @@ DEFAULT_VLM_DPO = {
 #   MOE DPO CONFIGS    #
 ########################
 
-# Base MoE DPO config - distributed strategy is applied automatically in runner
-# based on PEFT presence: DeepSpeed for LoRA, FSDP for full fine-tuning
+# MoE-tuned DPO defaults; the shared DPO runtime detects the loaded model.
 MOE_DPO = {
-    "training_type": "moe_dpo",
     "output_dir": DPO_OUTPUT_PATH,
     "num_train_epochs": 2,  # MoE models typically need fewer epochs
     "per_device_train_batch_size": 2,  # MoE models are larger, use smaller batch size
@@ -89,9 +85,6 @@ MOE_DPO = {
     "eval_strategy": "epoch",
     "max_grad_norm": 1.0,
     "bf16": True,
-    # Distributed strategy will be set automatically:
-    # - With PEFT: uses MOE_DEEPSPEED_CONFIG
-    # - Without PEFT: uses FSDP_CONFIG
     "deepspeed": MOE_DEEPSPEED_ZERO0_CONFIG,
     "chat_template": None,
     "chat_template_path": None,

@@ -20,6 +20,7 @@ import yaml
 from conftest import (
     assert_grpo_optimization,
     requires_gpu,
+    requires_multi_gpu,
     requires_single_gpu,
     require_vllm_architecture,
     run_e2e_training,
@@ -40,6 +41,7 @@ def _write_lfm3_grpo_config(tmp_path, *, use_peft: bool, mode: str) -> str:
     config["training_config"].update(
         {
             "max_steps": 4,
+            "trust_remote_code": True,
             "use_vllm": mode != "transformers",
             "vllm_mode": "colocate" if mode == "transformers" else mode,
         }
@@ -80,3 +82,9 @@ class TestDenseGRPO:
         config_path = _write_lfm3_grpo_config(tmp_path, use_peft=use_peft, mode=mode)
         result = run_e2e_training(config_path, e2e_output_dir)
         assert_grpo_optimization(result, min_steps=4)
+
+    @requires_multi_gpu
+    def test_server_mode_uses_shared_engine_lifecycle(self, e2e_output_dir):
+        config_path = str(FIXTURES / "e2e_grpo_server.yaml")
+        result = run_e2e_training(config_path, e2e_output_dir)
+        assert_grpo_optimization(result)

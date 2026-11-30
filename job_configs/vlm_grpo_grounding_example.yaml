@@ -21,7 +21,7 @@
 
 project_name: "vlm_grpo_grounding"
 model_name: "LFM2.5-VL-450M"
-training_type: "vlm_grpo"
+training_type: "grpo"
 
 dataset:
   path: "your-org/your-grounding-parquet"   # replace with your parquet / HF id

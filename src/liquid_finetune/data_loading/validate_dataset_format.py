@@ -91,6 +91,7 @@ def quick_validate_schema(
     num_samples: int = 10,
     image_root: str | None = None,
     model_name: str | None = None,
+    revision: str | None = None,
 ) -> None:
     """
     Fast schema validation on small sample. Fails fast on obvious errors.
@@ -106,7 +107,9 @@ def quick_validate_schema(
         f"[dim]Validating {source_type} schema ({num_samples} samples)...[/dim]"
     )
 
-    sample_ds = _load_sample_dataset(dataset_path, subset, split, num_samples)
+    sample_ds = _load_sample_dataset(
+        dataset_path, subset, split, num_samples, revision=revision
+    )
 
     if len(sample_ds) == 0:
         raise ValueError(f"Dataset appears to be empty: {dataset_path}")
@@ -151,6 +154,7 @@ def _load_sample_dataset(
     subset: str | None,
     split: str,
     num_samples: int,
+    revision: str | None = None,
 ) -> Dataset:
     """Load a small sample as HF Dataset."""
     try:
@@ -220,7 +224,11 @@ def _load_sample_dataset(
                 raise ValueError("Dataset split cannot be empty")
             for split_part in split_parts:
                 ds_stream = load_dataset(
-                    dataset_path, subset, split=split_part, streaming=True
+                    dataset_path,
+                    subset,
+                    split=split_part,
+                    streaming=True,
+                    revision=revision,
                 )
                 for item in ds_stream:
                     if len(samples) >= num_samples:

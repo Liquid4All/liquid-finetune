@@ -36,11 +36,10 @@ class TestGRPODefaultProfiles:
         names = set(TRAINING_DEFAULTS)
         assert "DEFAULT_GRPO" in names
         assert "DEFAULT_VLM_GRPO" in names
-        assert "MOE_GRPO" in names
+        assert "MOE_GRPO" not in names
 
     def test_default_grpo_has_expected_fields(self):
         cfg = TRAINING_DEFAULTS["DEFAULT_GRPO"]
-        assert cfg["training_type"] == "grpo"
         assert cfg["loss_type"] == "dapo"
         assert cfg["beta"] == 0.0
         assert cfg["vllm_mode"] == "colocate"

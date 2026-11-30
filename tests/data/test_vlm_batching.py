@@ -1,3 +1,4 @@
+import pickle
 from types import SimpleNamespace
 
 
@@ -13,6 +14,7 @@ from liquid_finetune.data_loading.vlm_batching import (
 
 from liquid_finetune.data_loading import image_loader
 from liquid_finetune.data_loading.tokenize_data import create_vlm_collate_fn
+from liquid_finetune.data_loading.vlm_collators import restore_vlm_container
 
 
 @pytest.fixture(autouse=True)
@@ -54,11 +56,11 @@ def test_image_cache_evicts_oldest_entries_by_decoded_bytes(tmp_path, monkeypatc
     for path in paths:
         _write_image(path)
 
-    closed_ids = []
+    closed_images = []
     original_close = Image.Image.close
 
     def tracking_close(image):
-        closed_ids.append(id(image))
+        closed_images.append(image)
         original_close(image)
 
     monkeypatch.setattr(Image.Image, "close", tracking_close)
@@ -67,11 +69,14 @@ def test_image_cache_evicts_oldest_entries_by_decoded_bytes(tmp_path, monkeypatc
 
     assert len(image_loader._IMAGE_CACHE) == 2
     assert image_loader._IMAGE_CACHE_BYTES == 600
-    assert id(next(iter(image_loader._IMAGE_CACHE.values()))) not in closed_ids
+    assert all(
+        next(iter(image_loader._IMAGE_CACHE.values())) is not image
+        for image in closed_images
+    )
 
     oldest_cached = next(iter(image_loader._IMAGE_CACHE.values()))
     image_loader.load_image(paths[0]).close()
-    assert id(oldest_cached) in closed_ids
+    assert any(oldest_cached is image for image in closed_images)
 
 
 def test_image_cache_does_not_retain_image_larger_than_budget(tmp_path, monkeypatch):
@@ -162,6 +167,54 @@ class _FakeProcessor:
         del kwargs
         self.images_seen.append(messages[0][0]["content"][0]["image"])
         return {"input_ids": torch.tensor([[1, 2, 3]])}
+
+
+def test_vlm_collator_is_picklable_for_spawn_workers():
+    collate = create_vlm_collate_fn(_FakeProcessor())
+    assert callable(pickle.loads(pickle.dumps(collate)))
+
+
+def test_vlm_dpo_restores_ray_stringified_message_content():
+    prompt = [
+        {
+            "role": "user",
+            "content": '[{"type":"image"},{"type":"text","text":"describe"}]',
+        }
+    ]
+
+    restored = restore_vlm_container("prompt", prompt)
+
+    assert restored[0]["content"] == [
+        {"type": "image"},
+        {"type": "text", "text": "describe"},
+    ]
+
+
+def test_vlm_dpo_restores_ray_stringified_message_parts():
+    prompt = [
+        {
+            "role": "user",
+            "content": [
+                "{'type': 'image'}",
+                "{'type': 'text', 'text': 'describe'}",
+            ],
+        }
+    ]
+
+    restored = restore_vlm_container("prompt", prompt)
+
+    assert restored[0]["content"] == [
+        {"type": "image"},
+        {"type": "text", "text": "describe"},
+    ]
+
+
+def test_vlm_dpo_does_not_parse_plain_json_text_as_message_parts():
+    chosen = [{"role": "assistant", "content": '["one", "two"]'}]
+
+    restored = restore_vlm_container("chosen", chosen)
+
+    assert restored[0]["content"] == '["one", "two"]'
 
 
 def test_vlm_collator_closes_batch_image_copy(tmp_path, monkeypatch):

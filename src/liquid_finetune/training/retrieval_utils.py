@@ -15,6 +15,7 @@ from liquid_finetune.training.utils.config_filter import (
     DISTRIBUTED_RUNTIME_EXCLUDED_KEYS,
     MANUAL_SHARDED_RUNTIME_EXCLUDED_KEYS,
     MODEL_RUNTIME_EXCLUDED_KEYS,
+    apply_runtime_training_args,
     filter_runtime_config_kwargs,
 )
 
@@ -174,8 +175,11 @@ def build_retrieval_training_args(
         "per_device_eval_batch_size",
         filtered.get("per_device_train_batch_size", 1),
     )
-    return args_cls(
-        report_to=tracker,
-        run_name=job_name,
-        **filtered,
+    return apply_runtime_training_args(
+        args_cls(
+            report_to=tracker,
+            run_name=job_name,
+            **filtered,
+        ),
+        train_config,
     )

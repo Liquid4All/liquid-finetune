@@ -1,6 +1,6 @@
 project_name: "e2e_vlm_full"
 model_name: "LFM2-VL-1.6B"
-training_type: "vlm_sft"
+training_type: "sft"
 
 dataset:
   path: "alay2shah/example-vlm-sft-dataset"

@@ -8,7 +8,6 @@ from liquid_finetune.distribution.distributed_configs import DEEPSPEED_ZERO2_CON
 
 
 DEFAULT_KTO = {
-    "training_type": "kto",
     "output_dir": KTO_OUTPUT_PATH,
     "num_train_epochs": 1,
     # Must be > 1: KTO estimates the KL term from mismatched prompt/completion

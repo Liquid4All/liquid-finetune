@@ -66,6 +66,7 @@ class ReservedEvalCallback(TrainerCallback):
         self._thread: threading.Thread | None = None
         self._consecutive_failures = 0
         self._disabled = False
+        self._engine_handle = None
         self._in_flight_lock = threading.Lock()
         self._in_flight_count = 0
 
@@ -87,25 +88,29 @@ class ReservedEvalCallback(TrainerCallback):
 
     def _run_loop(self) -> None:
         """Helper thread main loop. Runs eval cycles serially."""
-        from liquid_finetune.evaluation.backend import VLLMServerBackend
+        try:
+            while True:
+                req = self._input_q.get()
+                if req is None:
+                    break
+                try:
+                    metrics, ok = self._run_one_cycle(req)
+                    self._output_q.put(
+                        _EvalResult(step=req.step, metrics=metrics, ok=ok)
+                    )
+                except Exception:
+                    logger.exception(
+                        "[async_eval/reserved] cycle failed at step %d", req.step
+                    )
+                    self._output_q.put(_EvalResult(step=req.step, metrics={}, ok=False))
+                finally:
+                    self._release_eval_slot()
+        finally:
+            if self._engine_handle is not None:
+                self._engine_handle.stop()
+                self._engine_handle = None
 
-        backend = VLLMServerBackend(self.server_url)
-        while True:
-            req = self._input_q.get()
-            if req is None:
-                break
-            try:
-                metrics, ok = self._run_one_cycle(backend, req)
-                self._output_q.put(_EvalResult(step=req.step, metrics=metrics, ok=ok))
-            except Exception:
-                logger.exception(
-                    "[async_eval/reserved] cycle failed at step %d", req.step
-                )
-                self._output_q.put(_EvalResult(step=req.step, metrics={}, ok=False))
-            finally:
-                self._release_eval_slot()
-
-    def _run_one_cycle(self, backend, req: _EvalRequest) -> tuple[dict, bool]:
+    def _run_one_cycle(self, req: _EvalRequest) -> tuple[dict, bool]:
         """Respawn the server with the new checkpoint, wait for /health,
         then run all benchmarks through ``backend``.
 
@@ -115,14 +120,7 @@ class ReservedEvalCallback(TrainerCallback):
         NotImplementedError and empty-samples paths don't count as
         failures; they're healthy ways for a cycle to be a no-op.
         """
-        from liquid_finetune.distribution.vllm_server import wait_for_vllm_health
-
-        self._respawn_server(req.ckpt_path)
-        wait_for_vllm_health(
-            self.server_url,
-            timeout=600.0,
-            process=self._server_process,
-        )
+        backend = self._respawn_engine(req.ckpt_path)
 
         results: dict[str, float] = {}
         real_errors = 0
@@ -155,29 +153,16 @@ class ReservedEvalCallback(TrainerCallback):
         ok = bool(results) or real_errors == 0
         return results, ok
 
-    # === Subprocess management (helper thread owns it) ===
-
-    _server_process = None  # subprocess.Popen of vLLM OpenAI API server
-
-    def _respawn_server(self, ckpt_path: Path) -> None:
-        import shlex
-        import subprocess
-        import sys
+    def _respawn_engine(self, ckpt_path: Path):
         import time
         from urllib.parse import urlparse
 
-        # Tear down existing — then SLEEP to let CUDA fully release the GPU's
-        # memory. Without this pause, the next vLLM startup can race the
-        # kernel's allocator cleanup and fail engine-core init.
-        if self._server_process is not None and self._server_process.poll() is None:
-            self._server_process.terminate()
-            try:
-                self._server_process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self._server_process.kill()
-                self._server_process.wait(timeout=5)
+        from liquid_finetune.inference import launch_engine
+
+        if self._engine_handle is not None:
+            self._engine_handle.stop()
+            self._engine_handle = None
             time.sleep(5)
-        self._server_process = None
 
         port = urlparse(self.server_url).port or self.cfg.reserved.server_port
         if not self.eval_gpu_ids:
@@ -186,60 +171,24 @@ class ReservedEvalCallback(TrainerCallback):
                 "train_loop_config['async_eval_gpu_ids'] when mode=reserved."
             )
 
-        # Launch via the venv's own Python to guarantee the right interpreter
-        # (a system-wide ``vllm`` shim can point at a different Python). The
-        # OpenAI-compatible api_server exposes /v1/chat/completions.
-        cmd = [
-            sys.executable,
-            "-m",
-            "vllm.entrypoints.openai.api_server",
-            "--model",
-            str(ckpt_path),
-            "--host",
-            "0.0.0.0",
-            "--port",
-            str(port),
-            "--tensor-parallel-size",
-            str(self.cfg.tensor_parallel_size),
-            "--dtype",
-            self.cfg.dtype,
-            "--gpu-memory-utilization",
-            str(self.cfg.gpu_memory_utilization),
-            # Stable served-model-name so clients can address respawned
-            # servers by the same string across cycles.
-            "--served-model-name",
-            "default",
-        ]
+        config = {
+            "type": "vllm",
+            "host": "0.0.0.0",
+            "port": port,
+            "model_id": "default",
+            "tensor_parallel_size": self.cfg.tensor_parallel_size,
+            "dtype": self.cfg.dtype,
+            "gpu_memory_utilization": self.cfg.gpu_memory_utilization,
+            "startup_timeout": 600.0,
+            "log_path": str(self._eval_dir / "vllm_server" / "server.log"),
+        }
         if self.cfg.max_model_len is not None:
-            cmd += ["--max-model-len", str(self.cfg.max_model_len)]
-
-        # Strip distributed env vars leaking from the parent Ray worker
-        # (LOCAL_RANK, RANK, etc.) before pinning CUDA_VISIBLE_DEVICES to
-        # the carved-out eval GPUs.
-        from liquid_finetune.evaluation.sidecar_callback import _clean_subprocess_env
-
-        env = _clean_subprocess_env()
-        env["CUDA_VISIBLE_DEVICES"] = self.eval_gpu_ids
-
-        # Append server stdout+stderr across respawns so failures stay
-        # debuggable. Close the parent's fd as soon as Popen duplicates it
-        # into the child — otherwise we leak a fd per respawn over the
-        # lifetime of training.
-        log_dir = self._eval_dir / "vllm_server"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / "server.log"
-        logger.info(
-            "[async_eval/reserved] launching vLLM (log=%s): %s",
-            log_path,
-            " ".join(shlex.quote(c) for c in cmd),
+            config["max_model_len"] = self.cfg.max_model_len
+        devices = [item for item in self.eval_gpu_ids.split(",") if item]
+        self._engine_handle = launch_engine(
+            str(ckpt_path), config, visible_devices=devices
         )
-        with open(log_path, "ab") as server_log:
-            self._server_process = subprocess.Popen(
-                cmd,
-                env=env,
-                stdout=server_log,
-                stderr=subprocess.STDOUT,
-            )
+        return self._engine_handle.client
 
     # === TrainerCallback hooks ===
 
@@ -352,13 +301,6 @@ class ReservedEvalCallback(TrainerCallback):
                 break
             self._account_result(result)
             self._log_to_wandb(result)
-
-        if self._server_process is not None and self._server_process.poll() is None:
-            try:
-                self._server_process.terminate()
-                self._server_process.wait(timeout=10)
-            except Exception:
-                pass
 
     # === Helpers ===
 

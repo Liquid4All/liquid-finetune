@@ -8,6 +8,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 from liquid_finetune.data_loading.dataset_loader import DatasetLoader
 from liquid_finetune.evaluation.async_eval_config import AsyncEvalConfig
+from liquid_finetune.training.types import objective_name
 
 TrainingType = Literal[
     "sft",
@@ -87,6 +88,7 @@ class DatasetConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     path: str | None = None
+    revision: str | None = None
     train_path: str | None = None
     val_path: str | None = None
     type: DatasetType
@@ -198,10 +200,18 @@ class EvalSuiteConfig(BaseModel):
     benchmarks: list[EvalConfig] = Field(default_factory=list)
 
 
-class EvalBackendConfig(BaseModel):
+class EngineConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    type: Literal["hf", "vllm", "llama_cpp"] = "hf"
+    type: Literal[
+        "hf",
+        "vllm",
+        "sglang",
+        "llama_cpp",
+        "openai",
+        "litellm",
+        "openrouter",
+    ] = "hf"
     tensor_parallel_size: int = 1
     gpu_memory_utilization: float = 0.9
     dtype: str = "bfloat16"
@@ -209,29 +219,40 @@ class EvalBackendConfig(BaseModel):
     quantization: str | None = None
     base_url: str | None = None
     model_id: str | None = None
+    revision: str | None = None
     server_binary: str = "llama-server"
     host: str = "127.0.0.1"
-    port: int = 8080
+    port: int | None = None
     n_gpu_layers: int = 999
     mmproj: str | None = None
     server_args: list[str] = Field(default_factory=list)
     startup_timeout: float = 300.0
     request_timeout: float = 600.0
+    max_concurrency: int = 16
+    retries: int = 2
+    api_key_env: str | None = None
     log_path: str | None = None
 
     @model_validator(mode="after")
-    def _validate_backend(self) -> EvalBackendConfig:
+    def _validate_backend(self) -> EngineConfig:
         if self.tensor_parallel_size < 1:
             raise ValueError("backend.tensor_parallel_size must be >= 1")
         if self.gpu_memory_utilization <= 0 or self.gpu_memory_utilization > 1:
             raise ValueError("backend.gpu_memory_utilization must be in (0, 1]")
-        if not 1 <= self.port <= 65535:
+        if self.port is not None and not 1 <= self.port <= 65535:
             raise ValueError("backend.port must be in [1, 65535]")
         if self.startup_timeout <= 0:
             raise ValueError("backend.startup_timeout must be > 0")
         if self.request_timeout <= 0:
             raise ValueError("backend.request_timeout must be > 0")
+        if self.max_concurrency < 1:
+            raise ValueError("backend.max_concurrency must be >= 1")
+        if self.retries < 0:
+            raise ValueError("backend.retries must be >= 0")
         return self
+
+
+EvalBackendConfig = EngineConfig
 
 
 class EvalRunConfig(BaseModel):
@@ -252,7 +273,7 @@ class EvalRunConfig(BaseModel):
         validation_alias=AliasChoices("evals", "benchmarks"),
         serialization_alias="evals",
     )
-    backend: EvalBackendConfig = Field(default_factory=EvalBackendConfig)
+    backend: EngineConfig = Field(default_factory=EngineConfig)
     model_overrides: dict[str, Any] | None = Field(default=None, alias="model_config")
     output_path: str | None = None
     config_dir: str | None = None
@@ -324,21 +345,19 @@ class JobConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_job(self) -> JobConfig:
+        objective = objective_name(self.training_type)
         resolved_job_name = self.resolved_job_name
         if not all(c.isalnum() or c in "-_" for c in resolved_job_name):
             raise ValueError(
                 f"Invalid job name '{resolved_job_name}': only letters, numbers, hyphens, and underscores allowed"
             )
 
-        retrieval_types = {"embedding", "colbert"}
-        if (
-            self.training_type in retrieval_types
-            or self.dataset.type in retrieval_types
-        ) and self.training_type != self.dataset.type:
+        if objective != objective_name(self.dataset.type):
             raise ValueError(
-                "Retrieval jobs require matching training_type and dataset.type; "
+                "Jobs require matching training_type and dataset.type objectives; "
                 f"got {self.training_type!r} and {self.dataset.type!r}."
             )
+        retrieval_types = {"embedding", "colbert"}
         if (
             self.training_type in retrieval_types
             and self.peft_config is not None
@@ -404,25 +423,21 @@ class JobConfig(BaseModel):
                     "training_config.mini_batch_size requires a cached retrieval loss"
                 )
 
-        if self.training_type not in ("grpo", "vlm_grpo"):
+        if objective != "grpo":
             for key in ("rewards", "rl_env", "grpo_rollout"):
                 if getattr(self, key) is not None:
                     raise ValueError(
-                        f"Config key `{key}` is only valid for training_type in "
-                        f"('grpo', 'vlm_grpo'); got training_type={self.training_type!r}."
+                        f"Config key `{key}` is only valid for training_type='grpo'; "
+                        f"got training_type={self.training_type!r}."
                     )
         qat = self.training_config.qat
-        if (
-            qat is not None
-            and not qat.quantize_reference
-            and self.training_type not in ("dpo", "vlm_dpo", "moe_dpo")
-        ):
+        if qat is not None and not qat.quantize_reference and objective != "dpo":
             raise ValueError(
                 "training_config.qat.quantize_reference is only valid for DPO"
             )
         if (
             qat is not None
-            and self.training_type in ("grpo", "vlm_grpo")
+            and objective == "grpo"
             and bool(getattr(self.training_config, "use_vllm", False))
         ):
             raise ValueError(
@@ -468,12 +483,18 @@ class ResolvedJobConfig:
 
     def to_dict(self, dataset: tuple[Dataset, Dataset] | None = None) -> dict[str, Any]:
         dataset_to_use = dataset if dataset is not None else self.dataset
+        dataset_type = (
+            self.dataset.dataset_type
+            if isinstance(self.dataset, DatasetLoader)
+            else None
+        )
         return {
             "model_name": self.model_name,
             "job_name": self.job_name,
             "training_type": self.training_type,
             "training_config": self.training_config.value,
             "dataset": dataset_to_use,
+            "dataset_type": dataset_type,
             "peft_config": self.peft_config.value if self.peft_config else None,
             "benchmark_configs": self.benchmark_configs,
             "model_config": self.model_config,
