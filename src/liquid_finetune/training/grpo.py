@@ -99,9 +99,7 @@ def grpo_run(
         **filtered,
     )
 
-    model, processor = load_training_model(
-        training_config, train_config, is_vlm=is_vlm
-    )
+    model, processor = load_training_model(training_config, train_config, is_vlm=is_vlm)
     if is_moe_model(model):
         raise ValueError("GRPO for MoE models is not supported yet")
 

@@ -404,6 +404,7 @@ def _launch_ray_engine(
     base_url, capabilities, metadata = ray.get(
         actor.start.remote(model, dict(config), modality)
     )
+
     def stop_actor() -> None:
         try:
             ray.get(actor.stop.remote())
@@ -466,9 +467,7 @@ def _endpoint_handle(
         model=model,
         base_url=base_url,
         client=client,
-        capabilities=(
-            default_capabilities if capabilities is None else capabilities
-        ),
+        capabilities=(default_capabilities if capabilities is None else capabilities),
         metadata=metadata or {},
         **kwargs,
     )

@@ -324,9 +324,7 @@ def _ray_trainer(job_config: dict, execution_plan, server_handles):
     # materializes the tokenized SFT corpus once.
     dataset_config = job_config["dataset"]
     dataset_type = resolve_dataset_type(job_config)
-    tokenizer = load_preprocessing_tokenizer(
-        job_config, training_config, dataset_type
-    )
+    tokenizer = load_preprocessing_tokenizer(job_config, training_config, dataset_type)
 
     if isinstance(dataset_config, DatasetLoader):
         # Pre-tokenize SFT/DPO; retrieval, VLM, and GRPO pass raw rows through.
