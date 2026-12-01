@@ -48,9 +48,9 @@ class TestExampleSmoke:
         [
             ("sft_config_path", "sft"),
             ("dpo_config_path", "dpo"),
-            ("vlm_config_path", "vlm_sft"),
-            ("moe_sft_config_path", "moe_sft"),
-            ("moe_dpo_config_path", "moe_dpo"),
+            ("vlm_config_path", "sft"),
+            ("moe_sft_config_path", "sft"),
+            ("moe_dpo_config_path", "dpo"),
         ],
     )
     def test_example_parses_and_materializes(
@@ -60,10 +60,7 @@ class TestExampleSmoke:
         parsed = parse_job_config(config_path)
         materialized = materialize_job_config(parsed)
 
-        assert parsed.training_type in {
-            expected_type,
-            expected_type.removeprefix("moe_"),
-        }
+        assert parsed.training_type == expected_type
         assert materialized.training_type == expected_type
         assert materialized.dataset is not None
         assert isinstance(materialized.to_dict()["training_config"], dict)
@@ -161,9 +158,34 @@ class TestDirectPythonConfig:
         assert "deepspeed" in resolved
         assert job.evals is not None
 
+    def test_dataset_revision_survives_materialization(self):
+        job = JobConfig(
+            project_name="revision_job",
+            model_name="LFM2-1.2B",
+            training_type="sft",
+            dataset=DatasetConfig(
+                **BASE_SFT_DATASET,
+                revision="dataset-sha",
+            ),
+        )
+
+        materialized = materialize_job_config(job)
+
+        assert materialized.dataset is not None
+        assert materialized.dataset.revision == "dataset-sha"
+
     def test_run_config_accepts_job_model(self, monkeypatch):
         calls = {}
         monkeypatch.setenv("LIQUID_LAUNCHER", "ray")
+        monkeypatch.setattr(
+            "liquid_finetune.distribution.plan.probe_runtime",
+            lambda: {
+                "accelerator_family": "cuda",
+                "accelerator_count": 2,
+                "supported_dtypes": ["float32", "float16", "bfloat16"],
+                "features": {},
+            },
+        )
 
         def fake_ray_trainer(job_dict):
             calls["job_dict"] = job_dict
@@ -209,6 +231,7 @@ class TestDirectPythonConfig:
         run_config(job)
         assert calls["job_dict"]["job_name"] == "py_run"
         assert calls["job_dict"]["training_type"] == "sft"
+        assert calls["job_dict"]["_execution_plan"]["world_size"] == 2
 
     def test_run_config_accepts_eval_model(self, monkeypatch):
         calls = {}

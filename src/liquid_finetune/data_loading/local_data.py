@@ -19,7 +19,8 @@ def _load(loader, path: str, subset: str | None, split: str) -> Dataset:
     if source == "directory" or source == "huggingface":
         if loader.limit is not None and "[" not in split and "+" not in split:
             split = f"{split}[:{loader.limit}]"
-        return load_dataset(path, subset, split=split)
+        kwargs = {"revision": loader.revision} if source == "huggingface" else {}
+        return load_dataset(path, subset, split=split, **kwargs)
     builder = {
         "parquet": "parquet",
         "json": "json",

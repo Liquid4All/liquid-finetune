@@ -20,17 +20,138 @@ from liquid_finetune.checkpointing.manual_sharded import (
 logger = logging.getLogger(__name__)
 
 
-class RayDataLoaderMixin:
-    """Bypasses Accelerate's DistributedSampler for Ray-sharded data.
+class ModelFeatureTrainerMixin:
+    """Small Trainer seam for model features that affect the training runtime."""
 
-    Ray already shards data across workers via get_dataset_shard(), so we
-    return plain DataLoaders to avoid double-sharding. Uses
+    def __init__(
+        self,
+        *,
+        is_vlm: bool = False,
+        is_moe: bool = False,
+        lr_multipliers: dict[str, float] | None = None,
+        optimizer_type: str = "adamw",
+        group_by_image_tiles: bool = False,
+        ep_config: dict | None = None,
+        replicate_ep_batch: bool = False,
+        manual_sharded: bool = False,
+        run_name_template: str | None = None,
+        checkpoint_staging_dir: str | None = None,
+        manual_sharded_checkpoint_format: str = "hf",
+        manual_sharded_export_metadata: dict | None = None,
+        **kwargs,
+    ):
+        self.is_vlm = is_vlm
+        self.is_moe = is_moe
+        self.vlm_parameter_participation = is_vlm
+        self.lr_multipliers = lr_multipliers or {}
+        self.optimizer_type = optimizer_type
+        self.group_by_image_tiles = group_by_image_tiles
+        self.ep_config = ep_config
+        self.replicate_ep_batch = replicate_ep_batch
+        self.manual_sharded = manual_sharded
+        self.run_name_template = run_name_template
+        self.checkpoint_staging_dir = checkpoint_staging_dir
+        self.manual_sharded_checkpoint_format = manual_sharded_checkpoint_format
+        self.manual_sharded_export_metadata = dict(manual_sharded_export_metadata or {})
+        self._optimizer_group_names: list[str] = []
+        super().__init__(**kwargs)
+
+    def create_optimizer(self):
+        if self.optimizer is not None:
+            return self._maybe_trace_optimizer(self.optimizer)
+
+        if self.is_vlm:
+            from liquid_finetune.training.utils.vlm_optimizer import (
+                build_vlm_param_groups,
+                create_vlm_optimizer,
+            )
+
+            groups, self._optimizer_group_names = build_vlm_param_groups(
+                self.model,
+                self.lr_multipliers,
+                base_lr=self.args.learning_rate,
+                weight_decay=float(self.args.weight_decay),
+            )
+            self.optimizer = create_vlm_optimizer(
+                groups,
+                optimizer_type=self.optimizer_type,
+                betas=(self.args.adam_beta1, self.args.adam_beta2),
+            )
+        elif self.is_moe:
+            self.optimizer = torch.optim.AdamW(
+                (
+                    parameter
+                    for parameter in self.model.parameters()
+                    if parameter.requires_grad
+                ),
+                lr=self.args.learning_rate,
+                weight_decay=self.args.weight_decay,
+                betas=(self.args.adam_beta1, self.args.adam_beta2),
+                fused=torch.cuda.is_available(),
+            )
+        else:
+            self.optimizer = super().create_optimizer()
+        return self._maybe_trace_optimizer(self.optimizer)
+
+    def _maybe_trace_optimizer(self, optimizer):
+        if not self.is_moe:
+            return optimizer
+        from liquid_finetune.training.moe_utils.memory_trace import wrap_optimizer_step
+
+        return wrap_optimizer_step(optimizer, self._memory_trace_step)
+
+    def _memory_trace_step(self) -> int:
+        return int(getattr(getattr(self, "state", None), "global_step", 0))
+
+    def compute_loss(self, model, inputs, *args, **kwargs):
+        result = super().compute_loss(model, inputs, *args, **kwargs)
+        if self.is_moe:
+            from liquid_finetune.training.moe_utils.memory_trace import (
+                write_memory_trace_event,
+            )
+
+            write_memory_trace_event(
+                "after_forward_loss", step=self._memory_trace_step()
+            )
+        return result
+
+    def training_step(self, model, inputs, *args, **kwargs):
+        if self.ep_config is not None and self.replicate_ep_batch:
+            from liquid_finetune.training.moe_utils.parallel import (
+                replicate_batch_across_ep,
+            )
+
+            inputs = replicate_batch_across_ep(inputs, self.ep_config)
+        if self.is_moe:
+            from liquid_finetune.training.moe_utils.memory_trace import (
+                write_memory_trace_event,
+            )
+
+            write_memory_trace_event("train_step_start", step=self._memory_trace_step())
+        loss = super().training_step(model, inputs, *args, **kwargs)
+        if self.is_moe:
+            write_memory_trace_event("after_backward", step=self._memory_trace_step())
+        return loss
+
+    def log(self, logs: dict[str, float], *args, **kwargs) -> None:
+        if self.is_vlm:
+            from liquid_finetune.training.utils.vlm_optimizer import log_per_group_lrs
+
+            log_per_group_lrs(self.optimizer, self._optimizer_group_names, logs)
+        super().log(logs, *args, **kwargs)
+
+
+class ShardedDataLoaderMixin:
+    """Load datasets already sharded by the execution runtime.
+
+    The runtime owns distributed sharding, so this returns plain DataLoaders
+    to avoid double-sharding. Uses
     args.per_device_train_batch_size directly (NOT self._train_batch_size,
     which HF Trainer auto-multiplies by world_size).
     """
 
-    def _ray_dataloader_kwargs(self, *, training: bool) -> dict:
-        """Translate HF dataloader arguments for the Ray-sharded loader.
+    def _dataloader_kwargs(self, *, training: bool) -> dict:
+        """Translate HF dataloader arguments for the runtime-sharded loader.
 
         Ray owns distributed sharding, so this only configures local PyTorch
         loading. Worker-only options must not be passed with ``num_workers=0``.
@@ -49,6 +170,11 @@ class RayDataLoaderMixin:
             )
 
         if num_workers > 0:
+            # Models initialize CUDA/ROCm before Trainer builds its DataLoader.
+            # Spawn avoids forking an initialized accelerator runtime while
+            # retaining asynchronous preprocessing on the direct local path.
+            if torch.cuda.is_initialized():
+                kwargs["multiprocessing_context"] = "spawn"
             prefetch_factor = getattr(self.args, "dataloader_prefetch_factor", None)
             if prefetch_factor is not None:
                 prefetch_factor = int(prefetch_factor)
@@ -64,10 +190,14 @@ class RayDataLoaderMixin:
     def get_train_dataloader(self):
         batch_size = self.args.per_device_train_batch_size
         sampler = None
-        dataloader_kwargs = self._ray_dataloader_kwargs(training=True)
+        dataloader_kwargs = self._dataloader_kwargs(training=True)
         group_generator = None
         if getattr(self.args, "seed", None) is not None:
-            group_generator = torch.Generator().manual_seed(int(self.args.seed))
+            seed = int(self.args.seed)
+            if getattr(self, "ep_config", None) is not None:
+                seed += int(self.ep_config["dp_rank"])
+                dataloader_kwargs["drop_last"] = True
+            group_generator = torch.Generator().manual_seed(seed)
 
         if getattr(self, "group_by_image_tiles", False):
             sampler = get_tile_count_grouped_sampler(
@@ -99,11 +229,14 @@ class RayDataLoaderMixin:
             eval_dataset = self.eval_dataset
         if eval_dataset is None:
             raise ValueError("No evaluation dataset configured for this run")
+        kwargs = self._dataloader_kwargs(training=False)
+        if getattr(self, "ep_config", None) is not None:
+            kwargs["drop_last"] = True
         return DataLoader(
             eval_dataset,
             batch_size=self.args.per_device_eval_batch_size,
             collate_fn=self.data_collator,
-            **self._ray_dataloader_kwargs(training=False),
+            **kwargs,
         )
 
 
@@ -182,7 +315,8 @@ class ManualShardedCheckpointMixin:
             def _manual_prepare_model(
                 model, device_placement=None, evaluation_mode=False
             ):
-                del device_placement, evaluation_mode
+                if evaluation_mode and device_placement is not False:
+                    model = model.to(self.accelerator.device)
                 self.accelerator._models.append(model)
                 return model
 

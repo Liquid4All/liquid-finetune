@@ -2,10 +2,16 @@ from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
+import pytest
 from torch.utils.data import Dataset
 
-from liquid_finetune.training.moe_sft import LFMMoeSFTTrainer
-from liquid_finetune.training.utils.trainer_mixins import RayDataLoaderMixin
+from liquid_finetune.training.sft import LFMSFTTrainer
+from liquid_finetune.training.moe_utils.losses import MoETrainingConfig
+from liquid_finetune.training.moe_utils.parallel import prepare_moe_models
+from liquid_finetune.training.utils.trainer_mixins import (
+    ManualShardedCheckpointMixin,
+    ShardedDataLoaderMixin,
+)
 from liquid_finetune.training.moe_utils import ep_runtime as moe_ep_module
 
 
@@ -24,6 +30,46 @@ class LengthDataset(Dataset):
                 raise KeyError(item)
             return self.lengths
         return {"length": self.lengths[item]}
+
+
+def test_manual_sharded_trainer_places_unsharded_reference_model():
+    moved_to = []
+
+    class Model:
+        def to(self, device):
+            moved_to.append(device)
+            return self
+
+    class Base:
+        def create_accelerator_and_postprocess(self):
+            self.accelerator = SimpleNamespace(
+                device=torch.device("cpu"),
+                _models=[],
+                prepare_model=lambda model, **_: model,
+            )
+
+    class Trainer(ManualShardedCheckpointMixin, Base):
+        manual_sharded = True
+
+    trainer = Trainer()
+    trainer.create_accelerator_and_postprocess()
+    model = Model()
+
+    assert trainer.accelerator.prepare_model(model, evaluation_mode=True) is model
+    assert moved_to == [torch.device("cpu")]
+    assert trainer.accelerator._models == [model]
+
+
+def test_expert_parallelism_requires_runtime_execution_plan():
+    model = SimpleNamespace(config=SimpleNamespace(num_experts=8))
+
+    with pytest.raises(ValueError, match="requires an ExecutionPlan"):
+        prepare_moe_models(
+            model,
+            moe_config=MoETrainingConfig(),
+            ep_size=2,
+            use_fsdp2=False,
+        )
 
 
 def test_sender_expert_layout_round_trip():
@@ -206,9 +252,14 @@ def test_token_permutation_exchanges_weights_and_sorts_to_expert_major():
 
 
 def test_moe_sft_length_grouping_uses_dp_seed_for_ep():
-    trainer = LFMMoeSFTTrainer.__new__(LFMMoeSFTTrainer)
+    trainer = LFMSFTTrainer.__new__(LFMSFTTrainer)
     trainer.train_dataset = LengthDataset([8, 3, 5, 2])
     trainer._train_batch_size = 2
+    trainer.args = SimpleNamespace(
+        per_device_train_batch_size=2,
+        group_by_length=True,
+        seed=42,
+    )
     trainer.data_collator = lambda features: features
     trainer.ep_config = {"dp_rank": 3}
 
@@ -220,7 +271,7 @@ def test_moe_sft_length_grouping_uses_dp_seed_for_ep():
 
 
 def test_moe_sft_length_grouping_can_be_disabled():
-    trainer = LFMMoeSFTTrainer.__new__(LFMMoeSFTTrainer)
+    trainer = LFMSFTTrainer.__new__(LFMSFTTrainer)
     trainer.train_dataset = LengthDataset([8, 3, 5, 2])
     trainer._train_batch_size = 2
     trainer.args = SimpleNamespace(
@@ -236,8 +287,8 @@ def test_moe_sft_length_grouping_can_be_disabled():
     assert type(dataloader.sampler).__name__ == "RandomSampler"
 
 
-def test_ray_dataloader_length_grouping_is_toggleable():
-    trainer = RayDataLoaderMixin()
+def test_sharded_dataloader_length_grouping_is_toggleable():
+    trainer = ShardedDataLoaderMixin()
     trainer.train_dataset = LengthDataset([8, 3, 5, 2])
     trainer.args = SimpleNamespace(
         per_device_train_batch_size=2,
@@ -252,8 +303,9 @@ def test_ray_dataloader_length_grouping_is_toggleable():
     assert dataloader.sampler.generator.initial_seed() == 17
 
 
-def test_ray_dataloader_honors_hf_worker_controls():
-    trainer = RayDataLoaderMixin()
+def test_sharded_dataloader_honors_hf_worker_controls(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    trainer = ShardedDataLoaderMixin()
     trainer.train_dataset = LengthDataset([8, 3, 5, 2])
     trainer.args = SimpleNamespace(
         per_device_train_batch_size=2,
@@ -274,10 +326,11 @@ def test_ray_dataloader_honors_hf_worker_controls():
     assert dataloader.persistent_workers is True
     assert dataloader.pin_memory is True
     assert dataloader.drop_last is True
+    assert dataloader.multiprocessing_context.get_start_method() == "spawn"
 
 
-def test_ray_dataloader_omits_worker_only_options_without_workers():
-    trainer = RayDataLoaderMixin()
+def test_sharded_dataloader_omits_worker_only_options_without_workers():
+    trainer = ShardedDataLoaderMixin()
     trainer.train_dataset = LengthDataset([8, 3, 5, 2])
     trainer.args = SimpleNamespace(
         per_device_train_batch_size=2,

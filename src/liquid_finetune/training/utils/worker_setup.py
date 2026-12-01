@@ -1,73 +1,7 @@
-import os
+import math
 
-import liquid_finetune.distribution.ray_runtime  # noqa: F401
-
-import ray.train
-import torch
-from ray.train.torch import get_device as get_ray_torch_device
-
-from liquid_finetune.data_loading.ray_data_utils import ray_dataset_to_hf
-from liquid_finetune.checkpointing.model_loading import load_model
-from liquid_finetune.distribution.ray_runtime import is_single_visible_rocm_worker
-from liquid_finetune.training.utils.logging import init_tracker, is_rank_zero
-
-
-def _setup_ray_worker_logging(is_rank_zero_worker: bool) -> None:
-    """Disable noisy progress bars on non-rank-0 Ray Train workers."""
-    if is_rank_zero_worker:
-        return
-
-    import datasets
-
-    datasets.disable_progress_bars()
-
-
-def _pin_ray_worker_cuda_device() -> None:
-    """Pin this worker to the CUDA device assigned by Ray Train."""
-    if not torch.cuda.is_available():
-        return
-
-    if is_single_visible_rocm_worker():
-        os.environ["LOCAL_RANK"] = "0"
-        os.environ["ACCELERATE_TORCH_DEVICE"] = "cuda:0"
-        torch.cuda.set_device(0)
-        return
-
-    worker_device = get_ray_torch_device()
-    if worker_device.type != "cuda":
-        return
-
-    torch.cuda.set_device(worker_device)
-
-
-def setup_training_worker() -> None:
-    """Run common per-worker setup before model/data initialization."""
-    _setup_ray_worker_logging(is_rank_zero())
-    _pin_ray_worker_cuda_device()
-
-
-def get_ray_train_eval_datasets():
-    """Fetch Ray train/eval shards and convert them to HF datasets."""
-    train_ds_ray = ray.train.get_dataset_shard("train")
-    try:
-        eval_ds_ray = ray.train.get_dataset_shard("eval")
-    except KeyError:
-        eval_ds_ray = None
-    train_dataset = ray_dataset_to_hf(train_ds_ray)
-    eval_dataset = ray_dataset_to_hf(eval_ds_ray) if eval_ds_ray is not None else None
-    return train_dataset, eval_dataset
-
-
-def resolve_train_eval_datasets(train_dataset=None, eval_dataset=None):
-    """Use supplied datasets locally, otherwise resolve the Ray worker shard."""
-    if train_dataset is not None:
-        return train_dataset, eval_dataset, lambda trainer: trainer
-
-    setup_training_worker()
-    train_dataset, eval_dataset = get_ray_train_eval_datasets()
-    from ray.train.huggingface.transformers import prepare_trainer
-
-    return train_dataset, eval_dataset, prepare_trainer
+from liquid_finetune.checkpointing.model_loading import load_model, load_vlm_model
+from liquid_finetune.training.utils.logging import init_tracker
 
 
 def init_tracking_from_config(
@@ -113,5 +47,49 @@ def load_causal_lm_for_training(
         model_config=training_config.get("model_config"),
         chat_template=train_config.get("chat_template"),
         chat_template_path=train_config.get("chat_template_path"),
+        trust_remote_code=bool(train_config.get("trust_remote_code", False)),
         **load_kwargs,
     )
+
+
+def load_training_model(
+    training_config: dict,
+    train_config: dict,
+    *,
+    is_vlm: bool,
+    enable_rocm_text_fa2: bool = False,
+):
+    model_name = training_config.get("model_name", "")
+    if not is_vlm:
+        return load_causal_lm_for_training(
+            training_config,
+            model_name=model_name,
+            train_config=train_config,
+        )
+    return load_vlm_model(
+        model_name,
+        min_image_tokens=train_config.get("min_image_tokens"),
+        max_image_tokens=train_config.get("max_image_tokens"),
+        do_image_splitting=train_config.get("do_image_splitting", True),
+        enable_rocm_text_fa2=enable_rocm_text_fa2,
+    )
+
+
+def set_vlm_max_steps(
+    filtered: dict,
+    train_dataset,
+    *,
+    default_batch_size: int,
+    default_epochs: int,
+) -> None:
+    batch_size = filtered.get("per_device_train_batch_size", default_batch_size)
+    accumulation = filtered.get("gradient_accumulation_steps", 1)
+    epochs = filtered.pop("num_train_epochs", default_epochs)
+    max_steps = filtered.get("max_steps")
+    if max_steps is None or max_steps < 1:
+        steps_per_epoch = math.ceil(len(train_dataset) / batch_size)
+        filtered["max_steps"] = max(1, int(steps_per_epoch * epochs // accumulation))
+    else:
+        filtered["max_steps"] = int(max_steps)
+    if not filtered.get("dataloader_num_workers", 0):
+        filtered.pop("dataloader_prefetch_factor", None)

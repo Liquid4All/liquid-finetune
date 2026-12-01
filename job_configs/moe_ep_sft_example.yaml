@@ -1,6 +1,6 @@
 project_name: "my_moe_ep_sft_project"
 model_name: "LFM2-24B-A2B"
-training_type: "moe_sft"
+training_type: "sft"
 
 dataset:
   path: "HuggingFaceTB/smoltalk"

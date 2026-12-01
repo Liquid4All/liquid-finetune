@@ -28,6 +28,7 @@ class DatasetLoader:
         "vlm_grpo",
     ]
     model_name: str | None = None
+    revision: str | None = None
     limit: int | None = None
     split: str = "train"
     test_size: float | None = 0.2
@@ -82,6 +83,7 @@ class DatasetLoader:
             num_samples=10,
             image_root=self.image_root,
             model_name=self.model_name,
+            revision=self.revision,
         )
         eval_path = self.get_eval_path()
         if eval_path is not None:
@@ -93,6 +95,7 @@ class DatasetLoader:
                 num_samples=10,
                 image_root=self.image_root,
                 model_name=self.model_name,
+                revision=self.revision,
             )
         self._validated = True
 
@@ -193,6 +196,7 @@ class DatasetLoader:
                     subset,
                     split=split_part,
                     streaming=True,
+                    revision=self.revision,
                 )
 
                 for batch in hf_stream.batch(batch_size=batch_size):
@@ -275,7 +279,12 @@ class DatasetLoader:
         else:
             # Try HuggingFace dataset
             try:
-                dataset = load_dataset(self.dataset_path, self.subset, split=split_str)
+                dataset = load_dataset(
+                    self.dataset_path,
+                    self.subset,
+                    split=split_str,
+                    revision=self.revision,
+                )
             except Exception as e:
                 raise ValueError(
                     f"Failed to load HuggingFace dataset '{self.dataset_path}': {e}"

@@ -1,6 +1,6 @@
 project_name: "e2e_vlm_grpo"
 model_name: "LFM2-VL-1.6B"
-training_type: "vlm_grpo"
+training_type: "grpo"
 
 dataset:
   path: "alay2shah/example-vlm-sft-dataset"

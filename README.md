@@ -211,16 +211,31 @@ peft_config:
 `peft_config.extends` works the same way for LoRA defaults such as
 `DEFAULT_LORA` and `DEFAULT_VLM_LORA`.
 
+`training_type` selects only the objective: `sft`, `dpo`, `kto`, `grpo`,
+`embedding`, or `colbert`. Dataset type selects text or vision formatting, the
+loaded model config determines dense versus MoE behavior, and
+`training_config.moe_training.expert_parallel_size` enables EP. The legacy
+names `vlm_sft`, `vlm_dpo`, `vlm_grpo`, `moe_sft`, and `moe_dpo` remain valid
+aliases, but they resolve to the same objective implementations.
+
+To add an objective, implement `train(context)` in `training/<objective>.py` and
+add its name to `TRAINING_OBJECTIVES`. The runtime supplies datasets,
+device/distribution state, reporting, and trainer preparation. Model loading,
+VLM behavior, MoE transforms, and parallelism belong in their shared helpers,
+not in launcher-specific copies of the objective. Unsupported parallel axes are
+rejected during planning before model loading.
+
 Launch training:
 
 ```bash
 uv run liquid-finetune job_configs/sft_example.yaml
 ```
 
-Training uses Ray Train and Accelerate for distributed execution. SFT, DPO, VLM
-SFT, and VLM DPO automatically use the native Hugging Face Trainer when exactly
-one GPU is visible. Text and VLM GRPO use the native Trainer only for one-GPU
-`vllm_mode: colocate` runs. Set `LIQUID_LAUNCHER=ray` to force Ray. Unless
+One-GPU synchronous jobs run directly without importing Ray. Multi-GPU,
+multi-node, and jobs with auxiliary services use Ray as the control plane while
+PyTorch/Accelerate perform the training collectives. Text and VLM GRPO can run
+directly for one-GPU `vllm_mode: colocate` jobs. Set `LIQUID_LAUNCHER=ray` to
+force Ray. Unless
 `output_dir` is set, results are written to
 `outputs/{project_name}/{run_name}/`. Each run gets a unique name based on the
 model, dataset, learning rate, and timestamp.
@@ -257,6 +272,8 @@ CUDA/vLLM stack:
 ```bash
 uv run liquid-finetune job_configs/sft_example.yaml
 uv run liquid-finetune run job_configs/sft_example.yaml
+uv run lft doctor
+uv run lft plan job_configs/sft_example.yaml --target slurm:amd-mi300x
 uv run liquid-finetune job_configs/eval_standalone_example.yaml
 uv run liquid-finetune eval job_configs/eval_standalone_example.yaml --output results.json
 ```
@@ -284,9 +301,9 @@ uvx --from . liquid-finetune /absolute/path/to/config.yaml
 
 You can also start a run from Python. This uses the same backend dispatch as
 the CLI: configs with `slurm`, `modal`, or `kuberay` submit remotely; other
-configs run local training and require visible CUDA devices. SFT, DPO, VLM SFT,
-and VLM DPO use the native Trainer on one GPU; GRPO uses it only for one-GPU
-colocated vLLM; other modes use Ray.
+configs run local training and require a visible CUDA or ROCm device. Every
+synchronous one-GPU objective uses the direct in-process path; GRPO does so for
+one-GPU colocated vLLM. Multi-GPU and service-backed modes use Ray.
 
 ```python
 from liquid_finetune import run_config
@@ -308,11 +325,34 @@ Run that file inside an environment where `liquid-finetune` is installed:
 uv run --with-editable . python launch_training.py
 ```
 
+Inference, evaluation, judge rewards, and managed GRPO services share the same
+engine lifecycle. External orchestration code can use it without importing a
+data-generation workflow:
+
+```python
+from liquid_finetune.inference import InferenceRequest, launch_engine
+
+handle = launch_engine(
+    "LiquidAI/LFM2-1.2B",
+    {"type": "vllm", "gpu_memory_utilization": 0.8},
+)
+try:
+    result = handle.client.generate(
+        [InferenceRequest(prompt="Explain expert parallelism briefly.")]
+    )[0]
+finally:
+    handle.stop()
+```
+
+Use `handle.async_client(max_concurrency=...)` for bounded asynchronous request
+streams. The same API can connect to managed vLLM, SGLang, llama.cpp, local HF,
+or an OpenAI-compatible endpoint.
+
 ## Execution Backends
 
 Configs without a remote backend section run in the current environment through
-Ray Train. Add one of the backend blocks below to submit the same config to a
-remote runtime.
+the direct-or-Ray policy above. Add one of the backend blocks below to submit
+the same config to a remote runtime.
 
 ### Modal
 
@@ -616,9 +656,9 @@ references into each row's `messages` content before training.
 
 ### VLM DPO
 
-Use `training_type: "vlm_dpo"` for multimodal preference data. Each row should
-provide `prompt`, `chosen`, and `rejected` message lists plus either an `image`
-or `images` column:
+Use `training_type: "dpo"` with `dataset.type: "vlm_dpo"` for multimodal
+preference data. Each row should provide `prompt`, `chosen`, and `rejected`
+message lists plus either an `image` or `images` column:
 
 ```json
 {
@@ -721,10 +761,10 @@ runs create a new one.
 
 ## GRPO
 
-GRPO runs online RL with TRL v1's `GRPOTrainer`. Use `training_type: "grpo"`
-for text models and `training_type: "vlm_grpo"` for vision-language models.
-Both modes use the same YAML entrypoint as SFT/DPO, the same Ray Train
-launcher, and vLLM rollouts by default.
+GRPO runs online RL with TRL v1's `GRPOTrainer`. Use `training_type: "grpo"`;
+`dataset.type: "grpo"` selects text data and `dataset.type: "vlm_grpo"` selects
+vision-language data. Both modes use the same YAML entrypoint as SFT/DPO, the
+same direct-or-Ray runtime, and vLLM rollouts by default.
 
 ### Dataset Contract
 

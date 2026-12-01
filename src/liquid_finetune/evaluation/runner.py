@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from liquid_finetune.evaluation.backend import HFBackend, InferenceBackend
+from liquid_finetune.evaluation.backend import InferenceBackend
 from liquid_finetune.evaluation.base import Benchmark
+from liquid_finetune.inference.hf import create_hf_backend as create_hf_backend
 
 logger = logging.getLogger(__name__)
 
@@ -59,42 +61,17 @@ def load_eval_processor(model_ref: str, *, modality: str):
     raise ValueError(f"Unsupported eval modality: {modality!r}")
 
 
-def create_hf_backend(
-    model_ref: str,
-    *,
-    modality: str,
-    model_config: dict[str, Any] | None = None,
-) -> tuple[HFBackend, Any]:
-    import torch
-
-    from liquid_finetune.checkpointing.model_loading import load_model, load_vlm_model
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if modality == "text":
-        model, processor = load_model(
-            model_ref,
-            model_config=model_config,
-            install_memory_efficient_loss=False,
-        )
-    elif modality == "vlm":
-        model, processor = load_vlm_model(model_ref)
-    else:
-        raise ValueError(f"Unsupported eval modality: {modality!r}")
-
-    model.to(device)
-    model.eval()
-    return HFBackend(model, processor, device, modality=modality), processor
+def _config_dict(config) -> dict:
+    if hasattr(config, "model_dump"):
+        return config.model_dump(exclude_none=True)
+    return dict(config or {})
 
 
 def create_vllm_backend(model_ref: str, backend_config):
     from liquid_finetune.evaluation.backend import VLLMInProcessBackend
     from liquid_finetune.checkpointing.model_loading import _resolve_model_id
 
-    cfg = (
-        backend_config.model_dump(exclude_none=True)
-        if hasattr(backend_config, "model_dump")
-        else dict(backend_config or {})
-    )
+    cfg = _config_dict(backend_config)
     return VLLMInProcessBackend(
         model_path=_resolve_model_id(model_ref),
         tensor_parallel_size=int(cfg.get("tensor_parallel_size", 1)),
@@ -108,11 +85,7 @@ def create_vllm_backend(model_ref: str, backend_config):
 def create_llama_cpp_backend(model_ref: str, backend_config):
     from liquid_finetune.evaluation.backend import LlamaCppServerBackend
 
-    cfg = (
-        backend_config.model_dump(exclude_none=True)
-        if hasattr(backend_config, "model_dump")
-        else dict(backend_config or {})
-    )
+    cfg = _config_dict(backend_config)
     return LlamaCppServerBackend(
         model_path=model_ref,
         base_url=cfg.get("base_url"),
@@ -126,6 +99,26 @@ def create_llama_cpp_backend(model_ref: str, backend_config):
         startup_timeout=float(cfg.get("startup_timeout", 300.0)),
         request_timeout=float(cfg.get("request_timeout", 600.0)),
         log_path=cfg.get("log_path"),
+    )
+
+
+def create_openai_backend(model_ref: str, backend_config):
+    from liquid_finetune.inference import OpenAICompatibleBackend
+
+    cfg = _config_dict(backend_config)
+    backend_type = cfg.get("type", "openai")
+    base_url = cfg.get("base_url")
+    if backend_type == "openrouter" and not base_url:
+        base_url = "https://openrouter.ai/api"
+    if not base_url:
+        raise ValueError(f"backend.base_url is required for {backend_type}")
+    api_key = os.getenv(cfg["api_key_env"]) if cfg.get("api_key_env") else None
+    return OpenAICompatibleBackend(
+        base_url=base_url,
+        model_id=cfg.get("model_id") or model_ref,
+        api_key=api_key,
+        timeout=float(cfg.get("request_timeout", 600.0)),
+        retries=int(cfg.get("retries", 2)),
     )
 
 
@@ -257,17 +250,16 @@ def run_eval_config(
             model_ref,
             modality=cfg.modality,
             model_config=cfg.model_overrides,
+            revision=cfg.backend.revision,
         )
-    elif cfg.backend.type == "vllm":
-        processor = load_eval_processor(model_ref, modality=cfg.modality)
-        backend = create_vllm_backend(model_ref, cfg.backend)
-    elif cfg.backend.type == "llama_cpp":
-        # Backend-driven benchmarks do not need a Transformers processor;
-        # llama-server owns chat templating and vision preprocessing.
-        processor = None
-        backend = create_llama_cpp_backend(model_ref, cfg.backend)
+        handle = None
     else:
-        raise ValueError(f"Unsupported eval backend: {cfg.backend.type!r}")
+        from liquid_finetune.inference import launch_engine
+
+        # Server backends own chat templating and vision preprocessing.
+        processor = None
+        handle = launch_engine(model_ref, cfg.backend, modality=cfg.modality)
+        backend = handle.client
 
     benchmarks = create_benchmarks_from_eval_config(
         cfg.evals,
@@ -278,7 +270,10 @@ def run_eval_config(
         metrics = run_benchmarks_with_backend(benchmarks, backend)
     finally:
         try:
-            backend.close()
+            if handle is not None:
+                handle.stop()
+            else:
+                backend.close()
         except Exception:
             pass
 

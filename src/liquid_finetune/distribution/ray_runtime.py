@@ -28,12 +28,19 @@ def normalize_visible_devices() -> None:
         os.environ.pop("HIP_VISIBLE_DEVICES", None)
         return
 
-    rocr_visible = os.environ.get("ROCR_VISIBLE_DEVICES")
-    if "HIP_VISIBLE_DEVICES" not in os.environ and rocr_visible is not None:
-        os.environ["HIP_VISIBLE_DEVICES"] = rocr_visible
+    visible = (
+        os.environ.get("HIP_VISIBLE_DEVICES")
+        or os.environ.get("ROCR_VISIBLE_DEVICES")
+        or os.environ.get("CUDA_VISIBLE_DEVICES")
+    )
+    if visible is not None:
+        # Ray's AMD resource manager assigns HIP visibility, while Ray Train's
+        # generic Torch device manager indexes CUDA visibility. Keeping both
+        # aliases identical makes a one-GPU worker select logical cuda:0.
+        os.environ["HIP_VISIBLE_DEVICES"] = visible
+        os.environ["CUDA_VISIBLE_DEVICES"] = visible
 
     os.environ.pop("ROCR_VISIBLE_DEVICES", None)
-    os.environ.pop("CUDA_VISIBLE_DEVICES", None)
 
 
 def set_training_visible_devices(visible_devices: str) -> None:
@@ -177,7 +184,6 @@ def get_ray_env_vars(ray_temp_dir: str) -> dict[str, str]:
         "NCCL_SOCKET_IFNAME",
         "GLOO_SOCKET_IFNAME",
         "NCCL_SOCKET_FAMILY",
-        "HIP_VISIBLE_DEVICES",
         "LIQUID_JUDGE_LLM_CONFIG",
     ):
         value = os.environ.get(key)

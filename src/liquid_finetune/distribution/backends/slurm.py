@@ -8,6 +8,7 @@ from typing import Any
 import yaml
 
 from liquid_finetune import LIQUID_FINETUNE_DIR
+from liquid_finetune.training.objectives import objective_name
 
 
 _PASSTHROUGH_ENV_VARS = (
@@ -112,7 +113,7 @@ def _default_judge_gpus(config_dict: dict[str, Any]) -> int:
 
 def _default_gpus_per_task(config_dict: dict[str, Any]) -> int:
     training_config = config_dict.get("training_config", {})
-    if config_dict.get("training_type") not in ("grpo", "vlm_grpo"):
+    if objective_name(config_dict.get("training_type", "sft")) != "grpo":
         return 1
 
     rollout = config_dict.get("grpo_rollout") or {}
@@ -135,7 +136,7 @@ def _default_gpus_per_task(config_dict: dict[str, Any]) -> int:
     return max(1, server_gpus + judge_gpus + training_gpus)
 
 
-def _render_export_block(is_multinode: bool) -> str:
+def _render_export_block(is_multinode: bool, *, target: str | None = None) -> str:
     lines = [
         "export LIQUID_FINETUNE_FROM_SLURM=1",
         "export PYTHONUNBUFFERED=${PYTHONUNBUFFERED:-1}",
@@ -155,6 +156,8 @@ def _render_export_block(is_multinode: bool) -> str:
         "  unset HIP_VISIBLE_DEVICES",
         "fi",
     ]
+    if target:
+        lines.append(f"export LIQUID_TARGET_PROFILE={shlex.quote(target)}")
 
     if is_multinode:
         # Multi-node defaults should prefer the working CP/FSDP transport path.
@@ -282,7 +285,12 @@ set -euo pipefail
 {render_venv_activation_block(project_root)}
 
 {setup_block}
-{_render_export_block(is_multinode=int(slurm_settings["nodes"]) > 1)}
+{
+        _render_export_block(
+            is_multinode=int(slurm_settings["nodes"]) > 1,
+            target=slurm_config.get("target"),
+        )
+    }
 """
 
     is_multinode = int(slurm_settings["nodes"]) > 1

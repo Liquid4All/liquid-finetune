@@ -1,6 +1,6 @@
 project_name: "my_vlm_dpo_project"
 model_name: "LFM2-VL-1.6B"
-training_type: "vlm_dpo"
+training_type: "dpo"
 
 dataset:
   path: "/path/to/vlm_dpo_dataset.jsonl"

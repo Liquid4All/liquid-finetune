@@ -1,9 +1,6 @@
 import logging
 from typing import assert_never, cast
 
-from liquid_finetune.distribution.ray_runtime import normalize_visible_devices  # noqa: F401
-
-from ray.train.huggingface.transformers import prepare_trainer
 from sentence_transformers import SentenceTransformer, SentenceTransformerTrainer
 from sentence_transformers.evaluation import (
     InformationRetrievalEvaluator,
@@ -27,18 +24,16 @@ from liquid_finetune.training.retrieval_utils import (
 )
 from liquid_finetune.training.utils.logging import finish_tracker
 from liquid_finetune.training.utils.trainer_lifecycle import run_training_safely
-from liquid_finetune.training.utils.trainer_mixins import RayDataLoaderMixin
+from liquid_finetune.training.utils.trainer_mixins import ShardedDataLoaderMixin
 from liquid_finetune.training.utils.worker_setup import (
-    get_ray_train_eval_datasets,
     init_tracking_from_config,
-    setup_training_worker,
 )
 
 logger = logging.getLogger(__name__)
 
 
-class LFMEmbeddingTrainer(RayDataLoaderMixin, SentenceTransformerTrainer):
-    """Sentence Transformers trainer over Ray-owned dataset shards."""
+class LFMEmbeddingTrainer(ShardedDataLoaderMixin, SentenceTransformerTrainer):
+    """Sentence Transformers trainer over runtime-owned dataset shards."""
 
 
 def _build_evaluator(eval_dataset, prompts: dict, batch_size: int):
@@ -80,9 +75,21 @@ def _build_evaluator(eval_dataset, prompts: dict, batch_size: int):
     return evaluators
 
 
-def embedding_run(training_config: dict) -> None:
-    setup_training_worker()
-    train_dataset, eval_dataset = get_ray_train_eval_datasets()
+def train(context):
+    return embedding_run(
+        context.config,
+        context.train_dataset,
+        context.eval_dataset,
+        context.runtime.prepare_trainer,
+    )
+
+
+def embedding_run(
+    training_config: dict,
+    train_dataset,
+    eval_dataset=None,
+    prepare_trainer=lambda trainer: trainer,
+):
     train_dataset = canonical_retrieval_dataset(train_dataset)
     eval_dataset = canonical_retrieval_dataset(eval_dataset)
 
@@ -151,5 +158,6 @@ def embedding_run(training_config: dict) -> None:
         )
     )
     trainer = prepare_trainer(trainer)
-    run_training_safely(trainer, resume_from_checkpoint=resume_from)
+    result = run_training_safely(trainer, resume_from_checkpoint=resume_from)
     finish_tracker(tracker)
+    return result

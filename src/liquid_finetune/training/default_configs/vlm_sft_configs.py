@@ -1,26 +1,10 @@
 from liquid_finetune import SFT_OUTPUT_PATH
 from liquid_finetune.distribution.distributed_configs import DEEPSPEED_ZERO2_CONFIG
-from liquid_finetune.training.utils.config_filter import (
-    BASE_RUNTIME_EXCLUDED_KEYS,
-    DISTRIBUTED_RUNTIME_EXCLUDED_KEYS,
-    MANUAL_SHARDED_RUNTIME_EXCLUDED_KEYS,
-    MODEL_RUNTIME_EXCLUDED_KEYS,
-    VLM_RUNTIME_EXCLUDED_KEYS,
-)
 
 
 ########################
 #     SFT CONFIGS      #
 ########################
-
-VLM_SFT_EXCLUDED_KEYS = (
-    BASE_RUNTIME_EXCLUDED_KEYS
-    | MODEL_RUNTIME_EXCLUDED_KEYS
-    | DISTRIBUTED_RUNTIME_EXCLUDED_KEYS
-    | MANUAL_SHARDED_RUNTIME_EXCLUDED_KEYS
-    | VLM_RUNTIME_EXCLUDED_KEYS
-    | {"assistant_only_loss", "max_length"}
-)
 
 # Per-component LR multipliers (applied to base learning_rate).
 # Vision encoder trains at a lower LR to preserve pretrained features.
@@ -32,7 +16,6 @@ DEFAULT_LR_MULTIPLIERS = {
 
 
 DEFAULT_VLM_SFT = {
-    "training_type": "vlm_sft",
     "assistant_only_loss": True,
     "min_image_tokens": None,  # None = processor default; set int to override
     "max_image_tokens": None,  # None = processor default; set int to override

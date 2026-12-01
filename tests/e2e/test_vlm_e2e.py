@@ -243,3 +243,59 @@ class TestVLMStringContent:
         result = run_e2e_training(config_path, e2e_output_dir)
         assert_training_result(result)
         assert_checkpoints_exist(e2e_output_dir)
+
+
+def _write_vlm_dpo_config(tmp_path):
+    import json
+
+    import yaml
+    from PIL import Image
+
+    image_path = tmp_path / "preference.png"
+    Image.new("RGB", (48, 48), (20, 120, 220)).save(image_path)
+    data_path = tmp_path / "preferences.jsonl"
+    prompt = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image"},
+                {"type": "text", "text": "What color is the image?"},
+            ],
+        }
+    ]
+    with data_path.open("w") as output:
+        for _ in range(16):
+            output.write(
+                json.dumps(
+                    {
+                        "image": str(image_path),
+                        "prompt": prompt,
+                        "chosen": [
+                            {"role": "assistant", "content": "The image is blue."}
+                        ],
+                        "rejected": [
+                            {"role": "assistant", "content": "The image is red."}
+                        ],
+                    }
+                )
+                + "\n"
+            )
+
+    config = yaml.safe_load((FIXTURES / "e2e_vlm_dpo_lora.yaml").read_text())
+    config["dataset"]["path"] = str(data_path)
+    config_path = tmp_path / "vlm_dpo.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    return config_path
+
+
+class TestVLMDPOLoRA:
+    @requires_gpu
+    def test_training_completes_and_learns(self, e2e_output_dir, tmp_path):
+        result = run_e2e_training(str(_write_vlm_dpo_config(tmp_path)), e2e_output_dir)
+        assert_training_result(result, check_loss_trend=False)
+
+    @pytest.mark.single_gpu
+    @requires_single_gpu
+    def test_local_single_gpu_training(self, e2e_output_dir, tmp_path):
+        run_local_e2e_training(str(_write_vlm_dpo_config(tmp_path)), e2e_output_dir)
+        assert_local_model_saved(e2e_output_dir)

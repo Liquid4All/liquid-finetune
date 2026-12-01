@@ -1,28 +1,19 @@
 import logging
 from typing import cast
 
-from liquid_finetune.distribution.ray_runtime import normalize_visible_devices  # noqa: F401
-
-from ray.train.huggingface.transformers import prepare_trainer
 from torch.utils.data import DataLoader
 from transformers import PreTrainedTokenizerBase
 from trl import KTOConfig, KTOTrainer
 
 from liquid_finetune.training.utils.worker_setup import (
     default_eval_batch_size,
-    get_ray_train_eval_datasets,
     init_tracking_from_config,
     load_causal_lm_for_training,
-    setup_training_worker,
 )
 from liquid_finetune.checkpointing.callback import LiquidCheckpointCallback
-from liquid_finetune.evaluation import (
-    create_llm_benchmarks_from_config,
-    make_eval_callback,
-)
+from liquid_finetune.training.utils.benchmarking import add_benchmark_callback
 from liquid_finetune.training.utils.logging import (
     finish_tracker,
-    get_wandb_run_id,
     is_rank_zero,
 )
 from liquid_finetune.training.peft.peft import (
@@ -31,7 +22,7 @@ from liquid_finetune.training.peft.peft import (
     merge_and_save_peft_model,
 )
 from liquid_finetune.training.utils.trainer_mixins import (
-    RayDataLoaderMixin,
+    ShardedDataLoaderMixin,
 )
 from liquid_finetune.training.utils.trainer_lifecycle import (
     run_training_safely,
@@ -41,14 +32,15 @@ from liquid_finetune.training.utils.config_filter import (
     DISTRIBUTED_RUNTIME_EXCLUDED_KEYS,
     MANUAL_SHARDED_RUNTIME_EXCLUDED_KEYS,
     MODEL_RUNTIME_EXCLUDED_KEYS,
+    apply_runtime_training_args,
     filter_runtime_config_kwargs,
 )
 
 logger = logging.getLogger(__name__)
 
 
-class LFMKTOTrainer(RayDataLoaderMixin, KTOTrainer):
-    """KTO trainer with Ray-sharded data loaders."""
+class LFMKTOTrainer(ShardedDataLoaderMixin, KTOTrainer):
+    """KTO trainer over runtime-sharded datasets."""
 
     def get_train_dataloader(self):
         # KTO precomputes KL completions in fixed train-size groups. Keep the
@@ -81,8 +73,22 @@ class LFMKTOTrainer(RayDataLoaderMixin, KTOTrainer):
         return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys)
 
 
-def kto_run(training_config: dict) -> None:
-    """KTO training loop for Ray-sharded unpaired preference datasets.
+def train(context):
+    return kto_run(
+        context.config,
+        context.train_dataset,
+        context.eval_dataset,
+        context.runtime.prepare_trainer,
+    )
+
+
+def kto_run(
+    training_config: dict,
+    train_dataset,
+    eval_dataset=None,
+    prepare_trainer=lambda trainer: trainer,
+):
+    """KTO training loop for runtime-sharded unpaired preference datasets.
 
     Unlike DPO, KTO rows reach the workers untokenized (prompt/completion/
     label): TRL's KTOTrainer tokenizes and derives its KL mismatched-pair
@@ -90,9 +96,6 @@ def kto_run(training_config: dict) -> None:
     replicating that pipeline in Ray would couple us to experimental TRL
     internals. Each worker processes only its own shard.
     """
-    setup_training_worker()
-    train_dataset, eval_dataset = get_ray_train_eval_datasets()
-
     peft_config = training_config.get("peft_config")
     model_name = training_config.get("model_name", "")
     job_name = training_config.get("job_name", "liquid-ft-run")
@@ -145,7 +148,9 @@ def kto_run(training_config: dict) -> None:
         "run_name": job_name,
         **train_config_filtered,
     }
-    training_args = KTOConfig(**config_kwargs)
+    training_args = apply_runtime_training_args(
+        KTOConfig(**config_kwargs), train_config
+    )
 
     model, tokenizer = load_causal_lm_for_training(
         training_config,
@@ -183,25 +188,16 @@ def kto_run(training_config: dict) -> None:
         processing_class=cast(PreTrainedTokenizerBase, tokenizer),
     )
     trainer.add_callback(LiquidCheckpointCallback(run_name_template=run_name_template))
-    benchmark_configs = training_config.get("benchmark_configs")
-    if benchmark_configs and benchmark_configs.get("benchmarks"):
-        benchmarks = create_llm_benchmarks_from_config(benchmark_configs, tokenizer)
-        if benchmarks:
-            trainer.add_callback(
-                make_eval_callback(
-                    benchmarks=benchmarks,
-                    async_eval_cfg=training_config.get("async_eval"),
-                    benchmark_configs=benchmark_configs,
-                    server_url=training_config.get("async_eval_server_url"),
-                    eval_gpu_ids=training_config.get("async_eval_gpu_ids", ""),
-                    output_dir=output_dir,
-                    wandb_run_id=get_wandb_run_id(),
-                    config_dir=training_config.get("config_dir"),
-                )
-            )
+    add_benchmark_callback(
+        trainer,
+        training_config,
+        tokenizer,
+        is_vlm=False,
+        output_dir=output_dir,
+    )
 
     trainer = prepare_trainer(trainer)
-    run_training_safely(trainer, resume_from_checkpoint=resume_from)
+    result = run_training_safely(trainer, resume_from_checkpoint=resume_from)
 
     if (peft_config or adapter_path) and is_rank_zero():
         merge_and_save_peft_model(
@@ -209,3 +205,4 @@ def kto_run(training_config: dict) -> None:
         )
 
     finish_tracker(tracker)
+    return result

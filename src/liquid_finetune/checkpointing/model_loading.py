@@ -26,6 +26,27 @@ _TRUE_VALUES = {"1", "true", "yes", "on"}
 _ATTN_FALLBACK_WARNING_EMITTED = False
 
 
+def _install_remote_code_compat() -> None:
+    """Backfill the optional hub-kernel decorator used by LFM3 checkpoints."""
+    from transformers import integrations
+
+    if hasattr(integrations, "use_kernel_func_from_hub_with_fallback"):
+        return
+
+    use_kernel_func_from_hub = getattr(integrations, "use_kernel_func_from_hub", None)
+    if use_kernel_func_from_hub is None:
+        return
+
+    def use_kernel_func_from_hub_with_fallback(
+        function_name: str, _fallback_package: str
+    ):
+        return use_kernel_func_from_hub(function_name)
+
+    integrations.use_kernel_func_from_hub_with_fallback = (
+        use_kernel_func_from_hub_with_fallback
+    )
+
+
 def _get_attn_implementation() -> str:
     usable, reason = _flash_attn_2_status()
     if usable:
@@ -38,6 +59,19 @@ def _get_attn_implementation() -> str:
 
     _warn_flash_attn_2_fallback(reason)
     return "sdpa"
+
+
+def _get_vlm_attn_implementation() -> str | dict[str, str]:
+    if not getattr(torch.version, "hip", None):
+        return "sdpa"
+    text_implementation = _get_attn_implementation()
+    if text_implementation == "sdpa":
+        return "sdpa"
+    return {
+        "": text_implementation,
+        "text_config": text_implementation,
+        "vision_config": "sdpa",
+    }
 
 
 def _requires_flash_attn_2() -> bool:
@@ -55,6 +89,8 @@ def _warn_flash_attn_2_fallback(reason: str) -> None:
 
 
 def _flash_attn_2_status() -> tuple[bool, str]:
+    if not torch.cuda.is_available():
+        return False, "no accelerator is available"
     if not is_flash_attn_2_available():
         return False, "Transformers does not report flash-attn 2 as available"
 
@@ -182,10 +218,27 @@ def normalize_model_config_overrides(
     return normalized
 
 
-def _is_moe_model(model: AutoModelForCausalLM) -> bool:
-    model_type = getattr(model.config, "model_type", "")
-    architectures = getattr(model.config, "architectures", []) or []
-    return "moe" in model_type.lower() or any("Moe" in arch for arch in architectures)
+def is_moe_model(model) -> bool:
+    """Detect MoE capability from the loaded model, never its checkpoint name."""
+    configs = [getattr(model, "config", None)]
+    root_config = configs[0]
+    if root_config is not None:
+        configs.extend(
+            getattr(root_config, name, None)
+            for name in ("text_config", "language_config")
+        )
+    for config in configs:
+        if config is None:
+            continue
+        model_type = str(getattr(config, "model_type", ""))
+        architectures = getattr(config, "architectures", []) or []
+        if (
+            "moe" in model_type.lower()
+            or any("moe" in str(architecture).lower() for architecture in architectures)
+            or getattr(config, "num_experts", 0)
+        ):
+            return True
+    return False
 
 
 def _maybe_enable_grouped_mm(model: AutoModelForCausalLM) -> None:
@@ -193,7 +246,7 @@ def _maybe_enable_grouped_mm(model: AutoModelForCausalLM) -> None:
     if os.getenv("LIQUID_ENABLE_GROUPED_MM", "1") == "0":
         logger.info("Skipping grouped_mm expert implementation override")
         return
-    if not hasattr(model, "set_experts_implementation") or not _is_moe_model(model):
+    if not hasattr(model, "set_experts_implementation") or not is_moe_model(model):
         return
     model.set_experts_implementation("grouped_mm")
 
@@ -214,12 +267,18 @@ def _enforce_lfm_tied_word_embeddings(model: AutoModelForCausalLM) -> None:
 def load_tokenizer(
     model_name: str,
     *,
+    revision: str | None = None,
     chat_template: str | None = None,
     chat_template_path: str | None = None,
+    trust_remote_code: bool = False,
 ) -> AutoTokenizer:
     """Load only the tokenizer (lightweight, no model weights)."""
+    if trust_remote_code:
+        _install_remote_code_compat()
     model_id = _resolve_model_id(model_name)
-    tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_id, revision=revision, trust_remote_code=trust_remote_code
+    )
     return _apply_chat_template_override(
         tokenizer,
         model_name=model_name,
@@ -232,8 +291,10 @@ def load_model(
     model_name: str,
     model_config: dict | None = None,
     *,
+    revision: str | None = None,
     chat_template: str | None = None,
     chat_template_path: str | None = None,
+    trust_remote_code: bool = False,
     install_memory_efficient_loss: bool = True,
     enable_grouped_mm: bool = True,
 ) -> tuple[AutoModelForCausalLM, AutoTokenizer]:
@@ -244,11 +305,15 @@ def load_model(
         model_config: optional overrides applied to the model config before loading
             (e.g. rope_scaling, max_position_embeddings for YaRN)
     """
+    if trust_remote_code:
+        _install_remote_code_compat()
     attn_impl = _get_attn_implementation()
     model_id = _resolve_model_id(model_name)
     logger.info(f"Loading model: {model_id}")
 
-    config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
+    config = AutoConfig.from_pretrained(
+        model_id, revision=revision, trust_remote_code=trust_remote_code
+    )
     normalized_model_config = normalize_model_config_overrides(config, model_config)
     if normalized_model_config:
         for key, value in normalized_model_config.items():
@@ -262,7 +327,8 @@ def load_model(
         config=config,
         dtype=torch.bfloat16,
         attn_implementation=attn_impl,
-        trust_remote_code=True,
+        trust_remote_code=trust_remote_code,
+        revision=revision,
     )
     _enforce_lfm_tied_word_embeddings(model)
     model.config.use_cache = False
@@ -278,7 +344,9 @@ def load_model(
     else:
         logger.info("Skipping memory-efficient causal LM loss install")
 
-    tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_id, revision=revision, trust_remote_code=trust_remote_code
+    )
     tokenizer = _apply_chat_template_override(
         tokenizer,
         model_name=model_name,
@@ -306,13 +374,17 @@ def load_vlm_model(
     min_image_tokens: int | None = None,
     max_image_tokens: int | None = None,
     do_image_splitting: bool = True,
+    revision: str | None = None,
+    enable_rocm_text_fa2: bool = False,
 ) -> tuple[AutoModelForImageTextToText, AutoProcessor]:
     """Load a VLM model from the Hugging Face Hub or from a local path."""
 
     model_id = _resolve_model_id(model_name)
     logger.info(f"Loading VLM: {model_id}")
 
-    config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
+    config = AutoConfig.from_pretrained(
+        model_id, revision=revision, trust_remote_code=True
+    )
     model_type = getattr(config, "model_type", "")
     processor_kwargs = {"trust_remote_code": True}
     if model_type == "lfm3_vl":
@@ -358,15 +430,19 @@ def load_vlm_model(
         if max_image_tokens is not None:
             processor_kwargs["max_image_tokens"] = max_image_tokens
 
-    # SDPA is the common compatible implementation for the supported VLM towers.
     model = AutoModelForImageTextToText.from_pretrained(
         model_id,
         config=config,
         dtype=torch.bfloat16,
         trust_remote_code=True,
-        attn_implementation="sdpa",
+        attn_implementation=(
+            _get_vlm_attn_implementation() if enable_rocm_text_fa2 else "sdpa"
+        ),
+        revision=revision,
     )
-    processor = AutoProcessor.from_pretrained(model_id, **processor_kwargs)
+    processor = AutoProcessor.from_pretrained(
+        model_id, revision=revision, **processor_kwargs
+    )
 
     # Disable KV cache for training (required for gradient checkpointing)
     model.config.use_cache = False

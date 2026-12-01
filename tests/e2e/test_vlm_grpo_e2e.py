@@ -113,7 +113,7 @@ class TestVLMGRPO:
         metrics = result.metrics
 
         # Per-component LR metrics should be logged because
-        # LFMVLMGRPOTrainer.log() injects lr/<component> entries.
+        # The shared model-feature trainer injects lr/<component> entries.
         lr_keys = [k for k in metrics if k.startswith("lr/")]
         assert lr_keys, (
             f"No per-component LR metrics logged. Expected lr/vision_tower etc. "

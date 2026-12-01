@@ -6,7 +6,6 @@ from liquid_finetune.training.default_configs.dpo_configs import (
 from liquid_finetune.training.default_configs.grpo_configs import (
     DEFAULT_GRPO,
     DEFAULT_VLM_GRPO,
-    MOE_GRPO,
 )
 from liquid_finetune.training.default_configs.retrieval_configs import (
     DEFAULT_COLBERT,
@@ -36,7 +35,6 @@ TRAINING_DEFAULTS = {
     "MOE_DPO": MOE_DPO,
     "DEFAULT_GRPO": DEFAULT_GRPO,
     "DEFAULT_VLM_GRPO": DEFAULT_VLM_GRPO,
-    "MOE_GRPO": MOE_GRPO,
 }
 
 PEFT_DEFAULTS = {
@@ -63,7 +61,6 @@ __all__ = [
     "HIGH_R_LORA",
     "MINIMAL_VLM_LORA",
     "MOE_DPO",
-    "MOE_GRPO",
     "MOE_LORA",
     "MOE_LORA_HIGH_R",
     "MOE_SFT",

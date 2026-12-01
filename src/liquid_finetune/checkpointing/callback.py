@@ -3,9 +3,6 @@ import os
 from pathlib import Path
 from typing import Any
 
-from liquid_finetune.distribution.ray_runtime import normalize_visible_devices  # noqa: F401
-
-from ray import train
 from transformers import TrainingArguments
 from transformers.trainer_callback import TrainerCallback, TrainerControl, TrainerState
 
@@ -18,6 +15,7 @@ from liquid_finetune.checkpointing.paths import (
 )
 
 LIQUID_RAY_FINAL_METRICS_FILE = ".liquid_ray_final_metrics.json"
+_METRIC_REPORTER = None
 
 
 def _json_default(value: Any) -> Any:
@@ -35,11 +33,8 @@ def _json_default(value: Any) -> Any:
 
 
 def persist_rank_zero_metrics(output_dir: str | os.PathLike, metrics: dict) -> None:
-    """Persist final metrics for Ray Train results that omit metrics."""
-    try:
-        if train.get_context().get_world_rank() != 0:
-            return
-    except Exception:
+    """Persist final metrics from the rank-zero worker."""
+    if not is_rank_zero():
         return
 
     metrics_path = Path(output_dir) / LIQUID_RAY_FINAL_METRICS_FILE
@@ -53,8 +48,8 @@ def persist_rank_zero_metrics(output_dir: str | os.PathLike, metrics: dict) -> N
 
 
 def hydrate_missing_ray_metrics(result, output_dir: str):
-    """Fill Ray Train results from callback metrics when Ray omits them."""
-    if result is None or getattr(result, "metrics", None) is not None:
+    """Merge callback metrics into a local or Ray training result."""
+    if result is None:
         return result
 
     metrics_path = Path(output_dir) / LIQUID_RAY_FINAL_METRICS_FILE
@@ -62,18 +57,29 @@ def hydrate_missing_ray_metrics(result, output_dir: str):
         return result
 
     with metrics_path.open(encoding="utf-8") as f:
-        result.metrics = json.load(f)
+        persisted = json.load(f)
+
+    metrics = getattr(result, "metrics", None)
+    if metrics is None:
+        result.metrics = persisted
+    else:
+        metrics.update(persisted)
 
     return result
 
 
-def report_ray_metrics(metrics: dict, output_dir: str | os.PathLike) -> None:
+def configure_metric_reporter(reporter) -> None:
+    global _METRIC_REPORTER
+    _METRIC_REPORTER = reporter
+
+
+def report_metrics(metrics: dict, output_dir: str | os.PathLike) -> None:
     persist_rank_zero_metrics(output_dir, metrics)
-    try:
-        train.get_context()
-    except RuntimeError:
-        return
-    train.report(metrics=metrics, checkpoint=None)
+    if _METRIC_REPORTER is not None:
+        _METRIC_REPORTER(metrics)
+
+
+report_ray_metrics = report_metrics
 
 
 class LiquidCheckpointCallback(TrainerCallback):

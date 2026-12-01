@@ -29,8 +29,8 @@ def _init_distributed_for_export() -> None:
         return
     if not torch.cuda.is_available():
         raise RuntimeError(
-            "Manual-sharded export requires CUDA. Run this command on a GPU host "
-            "or inside an allocated GPU shell."
+            "Manual-sharded export requires a supported GPU accelerator. Run this "
+            "command on a GPU host or inside an allocated GPU shell."
         )
 
     if os.environ.get("RANK") is not None and os.environ.get("WORLD_SIZE") is not None:

@@ -1,0 +1,23 @@
+project_name: "e2e_vlm_dpo_lora"
+model_name: "LFM2-VL-1.6B"
+training_type: "dpo"
+
+dataset:
+  path: "/replaced/by/test/data.jsonl"
+  type: "vlm_dpo"
+  test_size: 0.2
+
+training_config:
+  extends: "DEFAULT_VLM_DPO"
+  num_train_epochs: 1
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 1
+  learning_rate: 5e-7
+  max_length: 256
+  save_strategy: "no"
+  eval_strategy: "epoch"
+  logging_steps: 1
+
+peft_config:
+  extends: "DEFAULT_VLM_LORA"
+  use_peft: true

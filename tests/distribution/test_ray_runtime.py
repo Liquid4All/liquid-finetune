@@ -2,6 +2,7 @@ import os
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from liquid_finetune.distribution import ray_runtime
 
@@ -19,6 +20,70 @@ def test_select_ray_temp_dir_honors_explicit_override(tmp_path, monkeypatch):
 
     assert selected == str(requested)
     assert requested.is_dir()
+
+
+def test_rocm_visibility_is_normalized_for_ray_torch(monkeypatch):
+    monkeypatch.setattr(ray_runtime, "_is_rocm_torch", lambda: True)
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "3,5")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "stale")
+
+    ray_runtime.normalize_visible_devices()
+
+    assert os.environ["HIP_VISIBLE_DEVICES"] == "3,5"
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "3,5"
+    assert "ROCR_VISIBLE_DEVICES" not in os.environ
+
+
+def test_rocm_worker_assignment_overrides_parent_cuda_visibility(monkeypatch):
+    monkeypatch.setattr(ray_runtime, "_is_rocm_torch", lambda: True)
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "5")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3,4,5")
+
+    ray_runtime.normalize_visible_devices()
+
+    assert os.environ["HIP_VISIBLE_DEVICES"] == "5"
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "5"
+
+
+def test_ray_runtime_env_does_not_override_worker_gpu_assignment(tmp_path, monkeypatch):
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "3,5")
+
+    env = ray_runtime.get_ray_env_vars(str(tmp_path))
+
+    assert "HIP_VISIBLE_DEVICES" not in env
+
+
+def test_ray_torch_context_normalizes_before_selecting_device(monkeypatch):
+    import ray.train.torch
+
+    from liquid_finetune.distribution import ray_trainer
+
+    calls = []
+    monkeypatch.setattr(
+        ray_trainer, "normalize_visible_devices", lambda: calls.append("normalize")
+    )
+    monkeypatch.setattr(
+        ray_trainer,
+        "patch_ray_rocm_torch_device_helpers",
+        lambda: calls.append("patch"),
+    )
+    monkeypatch.setattr(ray_trainer.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        ray.train.torch,
+        "get_device",
+        lambda: calls.append("get_device") or torch.device("cuda:0"),
+    )
+    monkeypatch.setattr(
+        ray_trainer.cuda,
+        "set_device",
+        lambda device: calls.append(f"set_device:{device}"),
+    )
+
+    with ray_trainer.AcceleratorSafeTorchContext():
+        pass
+
+    assert calls == ["normalize", "patch", "get_device", "set_device:cuda:0"]
 
 
 def test_select_ray_temp_dir_scopes_slurm_temp_to_tmpdir(tmp_path, monkeypatch):

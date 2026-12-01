@@ -10,6 +10,8 @@ from typing import Any
 
 import requests
 
+from liquid_finetune.inference import InferenceRequest, TRLGenerationBackend
+
 logger = logging.getLogger(__name__)
 
 JUDGE_LLM_CONFIG_ENV = "LIQUID_JUDGE_LLM_CONFIG"
@@ -111,6 +113,7 @@ class JudgeLLM:
         self.config = config
         self.session = session or requests.Session()
         self._tokenizer = tokenizer
+        self._backend = None
 
     def score(self, completions, **kwargs) -> list[float]:
         prompts = [
@@ -154,31 +157,27 @@ class JudgeLLM:
 
     def _generate(self, prompts: list[str]) -> list[str]:
         outputs: list[str] = []
+        if self._backend is None:
+            self._backend = TRLGenerationBackend(
+                self.config.base_url,
+                self.tokenizer,
+                timeout=self.config.timeout_s,
+                session=self.session,
+            )
         for start in range(0, len(prompts), self.config.batch_size):
             batch = prompts[start : start + self.config.batch_size]
-            response = self.session.post(
-                f"{self.config.base_url}/generate/",
-                json={
-                    "prompts": batch,
-                    "n": 1,
-                    "temperature": self.config.temperature,
-                    "top_p": self.config.top_p,
-                    "max_tokens": self.config.max_tokens,
-                    "logprobs": None,
-                },
-                timeout=self.config.timeout_s,
+            results = self._backend.generate(
+                [
+                    InferenceRequest(
+                        prompt=prompt,
+                        max_new_tokens=self.config.max_tokens,
+                        temperature=self.config.temperature,
+                        top_p=self.config.top_p,
+                    )
+                    for prompt in batch
+                ]
             )
-            if response.status_code != 200:
-                raise RuntimeError(
-                    f"Judge LLM request failed: {response.status_code} {response.text}"
-                )
-            completion_ids = response.json()["completion_ids"]
-            outputs.extend(
-                self.tokenizer.batch_decode(
-                    completion_ids,
-                    skip_special_tokens=True,
-                )
-            )
+            outputs.extend(result.text for result in results)
         return outputs
 
     def _parse_score(self, text: str) -> float:

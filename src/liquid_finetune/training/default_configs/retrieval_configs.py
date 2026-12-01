@@ -19,7 +19,6 @@ _DEFAULT_RETRIEVAL = {
 
 DEFAULT_EMBEDDING = {
     **_DEFAULT_RETRIEVAL,
-    "training_type": "embedding",
     "output_dir": BASE_OUTPUT_PATH / "embedding",
     "loss": "multiple_negatives_ranking",
     "prompts": {
@@ -31,7 +30,6 @@ DEFAULT_EMBEDDING = {
 
 DEFAULT_COLBERT = {
     **_DEFAULT_RETRIEVAL,
-    "training_type": "colbert",
     "output_dir": BASE_OUTPUT_PATH / "colbert",
     "loss": "contrastive",
     "temperature": 0.02,

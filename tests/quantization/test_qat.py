@@ -499,13 +499,14 @@ def test_metadata_round_trip_and_resume_mismatch(tmp_path):
 
 
 def _job_payload(training_type="sft", **training_config):
+    dataset_type = "grpo" if "grpo" in training_type else training_type
     return {
         "project_name": "qat-test",
         "model_name": "LiquidAI/LFM2-1.2B",
         "training_type": training_type,
         "dataset": {
             "path": "dummy",
-            "type": "grpo" if "grpo" in training_type else "sft",
+            "type": dataset_type,
         },
         "training_config": training_config,
     }

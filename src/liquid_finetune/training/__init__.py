@@ -1,102 +1,56 @@
-from collections.abc import Iterator, Mapping
 from importlib import import_module
-from types import MappingProxyType
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
-from liquid_finetune.distribution.ray_runtime import (
-    normalize_visible_devices,
-    patch_ray_rocm_torch_device_helpers,
-)
+from liquid_finetune.training.objectives import objective_name
 
-normalize_visible_devices()
-patch_ray_rocm_torch_device_helpers()
-
-_TRAINING_LOOP_TARGETS = MappingProxyType(
-    {
-        "sft": ("liquid_finetune.training.sft", "sft_run"),
-        "dpo": ("liquid_finetune.training.dpo", "dpo_run"),
-        "kto": ("liquid_finetune.training.kto", "kto_run"),
-        "embedding": ("liquid_finetune.training.embedding", "embedding_run"),
-        "colbert": ("liquid_finetune.training.colbert", "colbert_run"),
-        "vlm_sft": ("liquid_finetune.training.vlm_sft", "vlm_sft_run"),
-        "vlm_dpo": ("liquid_finetune.training.vlm_dpo", "vlm_dpo_run"),
-        "grpo": ("liquid_finetune.training.grpo", "grpo_run"),
-        "vlm_grpo": ("liquid_finetune.training.vlm_grpo", "vlm_grpo_run"),
-        "moe_sft": ("liquid_finetune.training.moe_sft", "moe_sft_run"),
-        "moe_dpo": ("liquid_finetune.training.moe_dpo", "moe_dpo_run"),
-    }
-)
+if TYPE_CHECKING:
+    from liquid_finetune.distribution.runtime import TrainContext
 
 
-PRETOKENIZED_TRAINING_TYPES = frozenset({"sft", "dpo", "moe_sft", "moe_dpo"})
+TRAINING_OBJECTIVES = ("sft", "dpo", "kto", "embedding", "colbert", "grpo")
 
 # Ray splits these datasets across workers. Datasets omitted from each tuple are
 # replicated, which lets rank zero report metrics over the complete eval set.
-TRAINING_DATASETS_TO_SPLIT = MappingProxyType(
-    {
-        "embedding": ("train",),
-        "colbert": ("train",),
-        "grpo": (),
-        "vlm_grpo": (),
-    }
-)
+TRAINING_DATASETS_TO_SPLIT = {
+    "embedding": ("train",),
+    "colbert": ("train",),
+    "grpo": (),
+}
 
 
-class _TrainingLoopRegistry(Mapping[str, Callable[[dict], None]]):
-    """Lazy training loop registry.
-
-    Keeping GRPO imports lazy matters on ROCm: importing TRL's GRPO module
-    imports vLLM, whose ROCm platform validates GPU visibility immediately.
-    Ray may inject per-worker visibility env vars before our worker setup hook
-    runs, so non-GRPO loops must not import that path at package import time.
-    """
-
-    def __getitem__(self, key: str) -> Callable[[dict], None]:
-        module_name, attr = _TRAINING_LOOP_TARGETS[key]
-        return getattr(import_module(module_name), attr)
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(_TRAINING_LOOP_TARGETS)
-
-    def __len__(self) -> int:
-        return len(_TRAINING_LOOP_TARGETS)
+def resolve_training_loop(name: str) -> Callable[["TrainContext"], object]:
+    """Import one objective only after the runtime assigned worker devices."""
+    name = objective_name(name)
+    if name not in TRAINING_OBJECTIVES:
+        raise ValueError(
+            f"Invalid training type: {name}. Available: {list(TRAINING_OBJECTIVES)}"
+        )
+    return import_module(f"liquid_finetune.training.{name}").train
 
 
-TRAINING_LOOPS = _TrainingLoopRegistry()
+def worker_main(context: "TrainContext"):
+    from liquid_finetune.checkpointing.callback import configure_metric_reporter
+
+    configure_metric_reporter(context.runtime.report)
+    return resolve_training_loop(context.config["training_type"])(context)
 
 
 def __getattr__(name: str):
-    loop_names = {
-        "sft_run": "sft",
-        "dpo_run": "dpo",
-        "kto_run": "kto",
-        "embedding_run": "embedding",
-        "colbert_run": "colbert",
-        "vlm_sft_run": "vlm_sft",
-        "vlm_dpo_run": "vlm_dpo",
-        "grpo_run": "grpo",
-        "vlm_grpo_run": "vlm_grpo",
-        "moe_sft_run": "moe_sft",
-        "moe_dpo_run": "moe_dpo",
-    }
-    if name in loop_names:
-        return TRAINING_LOOPS[loop_names[name]]
+    objective = name.removesuffix("_run")
+    if name.endswith("_run") and objective in TRAINING_OBJECTIVES:
+        return getattr(import_module(f"liquid_finetune.training.{objective}"), name)
     raise AttributeError(name)
 
 
 __all__ = [
-    "TRAINING_LOOPS",
-    "PRETOKENIZED_TRAINING_TYPES",
+    "TRAINING_OBJECTIVES",
     "TRAINING_DATASETS_TO_SPLIT",
+    "resolve_training_loop",
+    "worker_main",
     "sft_run",
     "dpo_run",
     "kto_run",
     "embedding_run",
     "colbert_run",
-    "vlm_sft_run",
-    "vlm_dpo_run",
     "grpo_run",
-    "vlm_grpo_run",
-    "moe_sft_run",
-    "moe_dpo_run",
 ]

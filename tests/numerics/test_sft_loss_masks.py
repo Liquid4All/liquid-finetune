@@ -262,7 +262,7 @@ def test_tokenize_and_pack_sft_preserves_assistant_masks(monkeypatch):
     )
 
     monkeypatch.setattr(
-        "liquid_finetune.data_loading.tokenize_data.ray.data.from_arrow",
+        "liquid_finetune.data_loading.tokenize_data._ray_data_from_arrow",
         lambda table: _FakePackedDataset(table.to_pylist()),
     )
 

@@ -240,12 +240,16 @@ def _generate_rayjob_manifest(
     cluster_spec = _resolve_kuberay_cluster_spec(kuberay_cfg)
     gpu_type = cluster_spec["gpu_type"]
     image = kuberay_cfg["image"]
-    ray_version = kuberay_cfg.get("ray_version", "2.48.0")
+    ray_version = kuberay_cfg.get("ray_version", "2.51.1")
 
     env_list = [
         {"name": "OUTPUT_DIR", "value": output_dir},
         {"name": "RAY_OBJECT_STORE_ALLOW_SLOW_STORAGE", "value": "1"},
     ]
+    if kuberay_cfg.get("target"):
+        env_list.append(
+            {"name": "LIQUID_TARGET_PROFILE", "value": kuberay_cfg["target"]}
+        )
     for key, value in kuberay_cfg.get("env", {}).items():
         env_list.append({"name": key, "value": str(value)})
 

@@ -5,7 +5,12 @@ import pytest
 import yaml
 from sentence_transformers import MultiVectorEncoder, SentenceTransformer
 
-from conftest import requires_gpu, requires_multi_gpu, run_e2e_training
+from conftest import (
+    requires_multi_gpu,
+    requires_single_gpu,
+    run_e2e_training,
+    run_local_e2e_training,
+)
 
 pytestmark = pytest.mark.retrieval
 FIXTURES = pathlib.Path(__file__).parent / "fixtures"
@@ -55,10 +60,11 @@ def _assert_checkpoint_reloads(kind, output_dir):
 
 
 @pytest.mark.parametrize("kind", ["embedding", "colbert"])
-@requires_gpu
+@pytest.mark.single_gpu
+@requires_single_gpu
 def test_single_gpu_retrieval_training_improves(kind, e2e_output_dir, tmp_path):
     config_path = _local_retrieval_config(kind, tmp_path)
-    result = run_e2e_training(str(config_path), e2e_output_dir)
+    result = run_local_e2e_training(str(config_path), e2e_output_dir)
     _assert_retrieval_improved(result)
     _assert_checkpoint_reloads(kind, e2e_output_dir)
 

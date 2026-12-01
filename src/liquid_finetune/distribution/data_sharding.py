@@ -1,4 +1,5 @@
 import copy
+import logging
 from typing import Dict, List, Optional
 
 from liquid_finetune.distribution.ray_runtime import normalize_visible_devices  # noqa: F401
@@ -10,8 +11,64 @@ from ray.train import DataConfig
 
 from liquid_finetune.distribution.rank_groups import build_replica_group_blocks
 
+logger = logging.getLogger(__name__)
 
-class ReplicaGroupDataConfig(DataConfig):
+
+def _pad_dataset_for_equal_shards(dataset: Dataset, shard_count: int) -> Dataset:
+    if shard_count < 1:
+        raise ValueError("shard_count must be at least 1")
+    row_count = dataset.count()
+    missing = (-row_count) % shard_count
+    if not missing or row_count == 0:
+        return dataset
+
+    full_repeats, prefix_count = divmod(missing, row_count)
+    additions = [dataset] * full_repeats
+    if prefix_count:
+        additions.append(dataset.limit(prefix_count))
+    logger.info(
+        "Padding %s-row dataset with %s deterministic repeat(s) for %s equal shards",
+        row_count,
+        missing,
+        shard_count,
+    )
+    return dataset.union(*additions)
+
+
+def _pad_split_datasets(datasets, datasets_to_split, shard_count):
+    names = set(datasets) if datasets_to_split == "all" else set(datasets_to_split)
+    return {
+        name: (
+            _pad_dataset_for_equal_shards(dataset, shard_count)
+            if name in names
+            else dataset
+        )
+        for name, dataset in datasets.items()
+    }
+
+
+class BalancedDataConfig(DataConfig):
+    """Pad only split datasets so Ray never drops remainder rows."""
+
+    def configure(
+        self,
+        datasets: Dict[str, Dataset],
+        world_size: int,
+        worker_handles: Optional[List[ActorHandle]],
+        worker_node_ids: Optional[List[str]],
+        **kwargs,
+    ) -> List[Dict[str, DataIterator]]:
+        datasets = _pad_split_datasets(datasets, self._datasets_to_split, world_size)
+        return super().configure(
+            datasets,
+            world_size,
+            worker_handles,
+            worker_node_ids,
+            **kwargs,
+        )
+
+
+class ReplicaGroupDataConfig(BalancedDataConfig):
     """Shard datasets by DP group and replicate each shard across a parallel group."""
 
     def __init__(
@@ -50,6 +107,9 @@ class ReplicaGroupDataConfig(DataConfig):
             replica_group_size=self._replica_group_size,
             worker_node_ids=worker_node_ids,
             require_rank_contiguous=False,
+        )
+        datasets = _pad_split_datasets(
+            datasets, self._datasets_to_split, len(replica_blocks)
         )
         output = [{} for _ in range(world_size)]
 

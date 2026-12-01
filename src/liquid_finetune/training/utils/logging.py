@@ -10,26 +10,23 @@ _ENV_DONE = False
 
 
 def _is_ray_worker() -> bool:
-    """Check if we're running inside a Ray worker process."""
-    # Ray sets these env vars in worker processes
     return any(
-        os.environ.get(var)
-        for var in ["RAY_WORKER_MODE", "RAY_RAYLET_PID", "RAY_JOB_ID"]
+        os.environ.get(name)
+        for name in ("RAY_WORKER_MODE", "RAY_RAYLET_PID", "RAY_JOB_ID")
     )
 
 
 def is_rank_zero() -> bool:
-    """Check if this is the main (rank 0) process for Ray Train.
-
-    Returns True if rank 0 or if not running in a Ray context (single process).
-    """
+    """Check rank without importing Ray in direct single-GPU jobs."""
     try:
-        from ray.train import get_context
+        import torch.distributed as dist
 
-        ctx = get_context()
-        return ctx is None or ctx.get_world_rank() == 0
-    except Exception:
-        return True
+        if dist.is_available() and dist.is_initialized():
+            return dist.get_rank() == 0
+    except ImportError:
+        pass
+
+    return True
 
 
 def init_tracker(

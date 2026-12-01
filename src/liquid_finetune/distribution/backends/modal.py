@@ -3,9 +3,16 @@ import sys
 
 import yaml
 
-_REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
 
 _HF_SECRET_NAME = "huggingface-secret"
+_GPU_TARGETS = {
+    "A100": "modal:a100",
+    "B200": "modal:b200",
+    "H100": "modal:h100",
+    "H200": "modal:h100",
+    "L40S": "modal:l40s",
+}
 
 
 def check_and_handle_modal(
@@ -198,6 +205,12 @@ def _submit(config_dict: dict, modal_cfg: dict) -> None:
         os.environ["LIQUID_FINETUNE_DIR"] = "/app"
         os.environ["OUTPUT_DIR"] = output_dir
         os.environ.pop("HF_HUB_OFFLINE", None)
+        target = modal_cfg.get("target")
+        gpu_name = str(modal_cfg.get("gpu", "H100")).split(":", 1)[0]
+        if target is None:
+            target = _GPU_TARGETS.get(gpu_name)
+        if target:
+            os.environ["LIQUID_TARGET_PROFILE"] = target
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
             f.write(cfg)
@@ -242,22 +255,32 @@ def _build_image(modal_cfg: dict):
 
     image = (
         modal.Image.from_registry(base_image, add_python="3.12")
+        .apt_install("git")
         .pip_install("uv")
         .add_local_file(str(pyproject), remote_path="/app/pyproject.toml", copy=True)
         .add_local_file(str(lockfile), remote_path="/app/uv.lock", copy=True)
         .run_commands(
-            # Export exact versions from lockfile, strip flash-attn (OOMs compiling
-            # from source on Modal builders), then install everything else.
-            "cd /app && uv export --frozen --no-dev --no-emit-project --no-hashes"
+            # The CUDA lock pins a prebuilt FA2 wheel matched to Torch, so this
+            # remains a binary-only install on Modal builders.
+            "cd /app && uv export --frozen --no-dev --group cuda"
+            " --group flash-attn --no-emit-project --no-hashes"
             " > requirements.txt"
-            " && grep -v flash-attn requirements.txt > requirements-modal.txt"
-            " && uv pip install --system -r requirements-modal.txt",
+            " && uv pip install --system -r requirements.txt",
         )
     )
 
     src_dir = _REPO_ROOT / "src" / "liquid_finetune"
     image = image.add_local_dir(
-        str(src_dir), remote_path="/app/src/liquid_finetune", copy=True
+        str(src_dir),
+        remote_path="/app/src/liquid_finetune",
+        copy=True,
+        ignore=["**/__pycache__/**", "**/*.pyc"],
+    )
+    image = image.add_local_dir(
+        str(_REPO_ROOT / "rewards"),
+        remote_path="/app/rewards",
+        copy=True,
+        ignore=["**/__pycache__/**", "**/*.pyc"],
     )
     image = image.env(
         {

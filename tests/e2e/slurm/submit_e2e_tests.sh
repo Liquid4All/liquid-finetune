@@ -155,6 +155,7 @@ if [[ ! -f "\${VENV_ACTIVATE}" ]]; then
   VENV_ACTIVATE="${ROOT_DIR}/.venv/bin/activate"
 fi
 source "\${VENV_ACTIVATE}"
+export PYTHONPATH="${ROOT_DIR}/src\${PYTHONPATH:+:\${PYTHONPATH}}"
 
 export LIQUID_E2E_MODE=${mode}
 export LIQUID_LAUNCHER=${mode}
@@ -213,7 +214,9 @@ EOF
 for test_file in \
     tests/e2e/test_dense_e2e.py \
     tests/e2e/test_grpo_e2e.py \
+    tests/e2e/test_kto_e2e.py \
     tests/e2e/test_moe_e2e.py \
+    tests/e2e/test_retrieval_e2e.py \
     tests/e2e/test_vlm_e2e.py \
     tests/e2e/test_vlm_grpo_e2e.py; do
   python -m pytest "${test_file}"

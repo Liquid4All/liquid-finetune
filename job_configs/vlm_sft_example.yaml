@@ -1,6 +1,6 @@
 project_name: "my_vlm_project"
 model_name: "LFM2-1.2B"
-training_type: "vlm_sft"
+training_type: "sft"
 
 dataset:
   path: "alay2shah/example-vlm-sft-dataset"
