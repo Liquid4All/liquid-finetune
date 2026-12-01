@@ -5,6 +5,7 @@ import pytest
 
 from liquid_finetune.checkpointing import model_loading
 from liquid_finetune.training import model_runtime
+from liquid_finetune.training.utils import worker_setup
 
 
 def test_vlm_attention_keeps_cuda_on_sdpa(monkeypatch):
@@ -126,3 +127,39 @@ def test_model_runtime_rejects_ep_for_dense_loaded_model():
             {"moe_training": {"expert_parallel_size": 2}},
             uses_peft=False,
         )
+
+
+def test_training_model_loader_routes_vision_capability(monkeypatch):
+    expected = object()
+
+    def load_vlm(*args, **kwargs):
+        return expected
+
+    monkeypatch.setattr(worker_setup, "load_vlm_model", load_vlm)
+
+    result = worker_setup.load_training_model(
+        {"model_name": "vision-model"},
+        {"max_image_tokens": 256},
+        is_vlm=True,
+        enable_rocm_text_fa2=True,
+    )
+
+    assert result is expected
+
+
+def test_vlm_step_resolution_is_shared_but_keeps_objective_defaults():
+    filtered = {
+        "gradient_accumulation_steps": 2,
+        "dataloader_prefetch_factor": 4,
+    }
+
+    worker_setup.set_vlm_max_steps(
+        filtered,
+        range(9),
+        default_batch_size=4,
+        default_epochs=3,
+    )
+
+    assert filtered["max_steps"] == 4
+    assert "num_train_epochs" not in filtered
+    assert "dataloader_prefetch_factor" not in filtered

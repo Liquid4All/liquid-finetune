@@ -14,7 +14,7 @@ from typing import Any, Literal, Mapping
 
 from liquid_finetune import LIQUID_FINETUNE_DIR
 from liquid_finetune.checkpointing.model_info import is_moe_model_from_name
-from liquid_finetune.training.types import is_vision_dataset, objective_name
+from liquid_finetune.training.objectives import is_vision_dataset, objective_name
 
 
 Launcher = Literal["local", "ray"]

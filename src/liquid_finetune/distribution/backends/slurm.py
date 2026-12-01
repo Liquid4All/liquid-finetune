@@ -8,7 +8,7 @@ from typing import Any
 import yaml
 
 from liquid_finetune import LIQUID_FINETUNE_DIR
-from liquid_finetune.training.types import objective_name
+from liquid_finetune.training.objectives import objective_name
 
 
 _PASSTHROUGH_ENV_VARS = (

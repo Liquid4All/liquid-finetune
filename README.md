@@ -219,7 +219,7 @@ names `vlm_sft`, `vlm_dpo`, `vlm_grpo`, `moe_sft`, and `moe_dpo` remain valid
 aliases, but they resolve to the same objective implementations.
 
 To add an objective, implement `train(context)` in `training/<objective>.py` and
-add one lazy entry to `TRAINING_LOOP_TARGETS`. The runtime supplies datasets,
+add its name to `TRAINING_OBJECTIVES`. The runtime supplies datasets,
 device/distribution state, reporting, and trainer preparation. Model loading,
 VLM behavior, MoE transforms, and parallelism belong in their shared helpers,
 not in launcher-specific copies of the objective. Unsupported parallel axes are

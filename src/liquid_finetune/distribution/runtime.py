@@ -12,6 +12,7 @@ from liquid_finetune.distribution.plan import (
     resolve_execution,
     write_run_manifest,
 )
+from liquid_finetune.training.objectives import objective_name, pretokenizes_text
 
 
 Identity = Callable[[Any], Any]
@@ -33,6 +34,82 @@ class TrainContext:
     runtime: Runtime
     train_dataset: Any
     eval_dataset: Any | None = None
+
+
+def resolve_dataset_type(job_config: dict[str, Any]) -> str | None:
+    dataset_type = job_config.get("dataset_type")
+    dataset = job_config.get("dataset")
+    if getattr(dataset, "dataset_type", None) is not None:
+        return dataset.dataset_type
+    if dataset_type is None and job_config["training_type"].startswith("vlm_"):
+        return job_config["training_type"]
+    return dataset_type
+
+
+def load_preprocessing_tokenizer(
+    job_config: dict[str, Any], train_config: dict, dataset_type: str | None
+):
+    if not pretokenizes_text(job_config["training_type"], dataset_type):
+        return None
+
+    from liquid_finetune.checkpointing.model_loading import load_tokenizer
+
+    return load_tokenizer(
+        job_config["model_name"],
+        chat_template=train_config.get("chat_template"),
+        chat_template_path=train_config.get("chat_template_path"),
+        trust_remote_code=bool(train_config.get("trust_remote_code", False)),
+    )
+
+
+def build_worker_config(
+    job_config: dict[str, Any], train_config: dict, dataset_type: str | None
+) -> dict[str, Any]:
+    return {
+        "training_type": objective_name(job_config["training_type"]),
+        "dataset_type": dataset_type,
+        "model_name": job_config["model_name"],
+        "job_name": job_config.get("job_name", "liquid-ft-run"),
+        "train_config": train_config,
+        "peft_config": job_config.get("peft_config"),
+        "model_config": job_config.get("model_config"),
+        "benchmark_configs": job_config.get("benchmark_configs"),
+        "rewards": job_config.get("rewards"),
+        "rl_env": job_config.get("rl_env"),
+        "grpo_rollout": job_config.get("grpo_rollout"),
+        "async_eval": job_config.get("async_eval"),
+        "config_dir": job_config.get("config_dir"),
+    }
+
+
+def resolve_worker_plan(
+    job_config: dict[str, Any],
+    train_config: dict,
+    *,
+    world_size: int,
+    execution_plan: ExecutionPlan | None = None,
+    runtime_info: dict[str, Any] | None = None,
+) -> ExecutionPlan:
+    serialized = job_config.get("_execution_plan")
+    plan = execution_plan or (
+        ExecutionPlan.from_dict(serialized) if serialized else None
+    )
+    if plan is not None and plan.world_size == world_size:
+        return plan
+
+    config = {
+        **job_config,
+        "training_config": train_config,
+        "ray_config": {
+            **(job_config.get("ray_config") or {}),
+            "num_workers": world_size,
+        },
+    }
+    return resolve_execution(
+        config,
+        runtime_info,
+        target=plan.target if plan is not None else None,
+    )
 
 
 def local_runtime() -> Runtime:

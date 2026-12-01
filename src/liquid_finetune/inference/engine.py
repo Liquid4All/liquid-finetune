@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from liquid_finetune.inference.client import (
     OpenAICompatibleBackend,
@@ -217,31 +217,10 @@ class LlamaCppServerBackend(OpenAICompatibleBackend):
             start_new_session=True,
         )
         try:
-            self._wait_until_ready(startup_timeout)
+            _wait_for_health(self.base_url, self.process, timeout=startup_timeout)
         except Exception:
             self.close()
             raise
-
-    def _wait_until_ready(self, timeout: float) -> None:
-        deadline = time.monotonic() + timeout
-        last_error = None
-        while time.monotonic() < deadline:
-            if self.process is not None and self.process.poll() is not None:
-                raise RuntimeError(
-                    "llama-server exited during startup with code "
-                    f"{self.process.returncode}"
-                )
-            try:
-                response = self.session.get(
-                    f"{self.base_url}/health", timeout=min(5.0, timeout)
-                )
-                if response.ok:
-                    return
-            except Exception as exc:
-                last_error = exc
-            time.sleep(0.25)
-        detail = f": {last_error}" if last_error else ""
-        raise TimeoutError(f"llama-server did not become healthy in {timeout}s{detail}")
 
     def close(self) -> None:
         super().close()
@@ -366,39 +345,13 @@ def launch_engine(
         _stop_process(process)
         raise
 
-    if backend == "trl":
-        client = TRLGenerationBackend(
-            base_url,
-            cfg["tokenizer"],
-            timeout=float(cfg.get("request_timeout", 600.0)),
-        )
-        capabilities = frozenset({"text", "sampling", "weight_sync"})
-    else:
-        client = OpenAICompatibleBackend(
-            base_url,
-            cfg.get("model_id") or model,
-            timeout=float(cfg.get("request_timeout", 600.0)),
-            retries=int(cfg.get("retries", 2)),
-        )
-        capabilities = frozenset(
-            {
-                "text",
-                "chat",
-                "sampling",
-                "tools",
-                "structured",
-                "multiple_choices",
-            }
-            | ({"vlm"} if modality == "vlm" else set())
-        )
-    return EngineHandle(
-        backend=backend,
-        model=model,
-        base_url=base_url,
-        client=client,
-        capabilities=capabilities,
+    return _endpoint_handle(
+        model,
+        cfg,
+        base_url,
+        modality=modality,
         metadata={"pid": process.pid, "command": command},
-        _stop=lambda: _stop_process(process),
+        stop=lambda: _stop_process(process),
     )
 
 
@@ -411,45 +364,7 @@ def _external_engine(
         base_url = "https://openrouter.ai/api"
     if not base_url:
         raise ValueError(f"base_url is required for external {backend} inference")
-    if backend == "trl":
-        client = TRLGenerationBackend(
-            str(base_url),
-            config["tokenizer"],
-            timeout=float(config.get("request_timeout", 600.0)),
-        )
-        return EngineHandle(
-            backend=backend,
-            model=model,
-            base_url=str(base_url),
-            client=client,
-            capabilities=frozenset({"text", "sampling", "weight_sync"}),
-        )
-    key_name = config.get("api_key_env")
-    api_key = os.getenv(key_name) if key_name else None
-    client = OpenAICompatibleBackend(
-        str(base_url),
-        str(config.get("model_id") or model),
-        api_key=api_key,
-        timeout=float(config.get("request_timeout", 600.0)),
-        retries=int(config.get("retries", 2)),
-    )
-    return EngineHandle(
-        backend=backend,
-        model=model,
-        base_url=str(base_url),
-        client=client,
-        capabilities=frozenset(
-            {
-                "text",
-                "chat",
-                "sampling",
-                "tools",
-                "structured",
-                "multiple_choices",
-            }
-            | ({"vlm"} if modality == "vlm" else set())
-        ),
-    )
+    return _endpoint_handle(model, config, str(base_url), modality=modality)
 
 
 def _launch_ray_engine(
@@ -489,34 +404,73 @@ def _launch_ray_engine(
     base_url, capabilities, metadata = ray.get(
         actor.start.remote(model, dict(config), modality)
     )
-    if config.get("type") == "trl":
-        client = TRLGenerationBackend(
-            base_url,
-            config["tokenizer"],
-            timeout=float(config.get("request_timeout", 600.0)),
-        )
-    else:
-        client = OpenAICompatibleBackend(
-            base_url,
-            str(config.get("model_id") or model),
-            timeout=float(config.get("request_timeout", 600.0)),
-            retries=int(config.get("retries", 2)),
-        )
-
     def stop_actor() -> None:
         try:
             ray.get(actor.stop.remote())
         finally:
             ray.kill(actor, no_restart=True)
 
+    return _endpoint_handle(
+        model,
+        config,
+        base_url,
+        modality=modality,
+        capabilities=frozenset(capabilities),
+        metadata={**metadata, "placement": "ray"},
+        stop=stop_actor,
+    )
+
+
+def _endpoint_handle(
+    model: str,
+    config: Mapping[str, Any],
+    base_url: str,
+    *,
+    modality: str,
+    capabilities: frozenset[str] | None = None,
+    metadata: dict[str, Any] | None = None,
+    stop: Callable[[], None] | None = None,
+) -> EngineHandle:
+    backend = str(config.get("type", "openai"))
+    timeout = float(config.get("request_timeout", 600.0))
+    if backend == "trl":
+        client = TRLGenerationBackend(
+            base_url,
+            config["tokenizer"],
+            timeout=timeout,
+        )
+        default_capabilities = frozenset({"text", "sampling", "weight_sync"})
+    else:
+        key_name = config.get("api_key_env")
+        client = OpenAICompatibleBackend(
+            base_url,
+            str(config.get("model_id") or model),
+            api_key=os.getenv(key_name) if key_name else None,
+            timeout=timeout,
+            retries=int(config.get("retries", 2)),
+        )
+        default_capabilities = frozenset(
+            {
+                "text",
+                "chat",
+                "sampling",
+                "tools",
+                "structured",
+                "multiple_choices",
+            }
+            | ({"vlm"} if modality == "vlm" else set())
+        )
+    kwargs = {"_stop": stop} if stop is not None else {}
     return EngineHandle(
-        backend=str(config.get("type")),
+        backend=backend,
         model=model,
         base_url=base_url,
         client=client,
-        capabilities=frozenset(capabilities),
-        metadata={**metadata, "placement": "ray"},
-        _stop=stop_actor,
+        capabilities=(
+            default_capabilities if capabilities is None else capabilities
+        ),
+        metadata=metadata or {},
+        **kwargs,
     )
 
 

@@ -1,6 +1,3 @@
-import logging
-import math
-
 from transformers import Trainer, TrainingArguments
 from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
 
@@ -10,7 +7,6 @@ from liquid_finetune.checkpointing.manual_sharded import (
     save_manual_sharded_checkpoint,
     should_run_final_manual_sharded_save,
 )
-from liquid_finetune.checkpointing.model_loading import load_vlm_model
 from liquid_finetune.data_loading.tokenize_data import create_vlm_collate_fn
 from liquid_finetune.data_loading.vlm_batching import add_vlm_tile_counts
 from liquid_finetune.quantization.qat import (
@@ -31,12 +27,11 @@ from liquid_finetune.training.model_runtime import (
     synchronize_model_runtime,
 )
 from liquid_finetune.training.peft.peft import (
-    apply_peft_to_model,
-    load_peft_adapter,
+    configure_peft_model,
     merge_and_save_distributed_peft_model,
     merge_and_save_peft_model,
 )
-from liquid_finetune.training.types import is_vision_dataset
+from liquid_finetune.training.objectives import is_vision_dataset
 from liquid_finetune.training.utils.benchmarking import add_benchmark_callback
 from liquid_finetune.training.utils.config_filter import (
     VLM_RUNTIME_EXCLUDED_KEYS,
@@ -65,10 +60,9 @@ from liquid_finetune.training.utils.vlm_parameter_participation import (
 from liquid_finetune.training.utils.worker_setup import (
     default_eval_batch_size,
     init_tracking_from_config,
-    load_causal_lm_for_training,
+    load_training_model,
+    set_vlm_max_steps,
 )
-
-logger = logging.getLogger(__name__)
 
 
 class LFMDataCollatorForLanguageModeling(DataCollatorForLanguageModeling):
@@ -133,7 +127,6 @@ def sft_run(
     execution_plan=None,
 ):
     peft_config = training_config.get("peft_config")
-    model_name = training_config.get("model_name", "")
     job_name = training_config.get("job_name", "liquid-ft-run")
     train_config = training_config.get("train_config", {})
     is_vlm = is_vision_dataset(training_config.get("dataset_type"))
@@ -143,20 +136,12 @@ def sft_run(
     output_dir = train_config.get("output_dir", "")
     uses_peft = bool(peft_config or adapter_path)
 
-    if is_vlm:
-        model, processor = load_vlm_model(
-            model_name,
-            min_image_tokens=train_config.get("min_image_tokens"),
-            max_image_tokens=train_config.get("max_image_tokens"),
-            do_image_splitting=train_config.get("do_image_splitting", True),
-            enable_rocm_text_fa2=True,
-        )
-    else:
-        model, processor = load_causal_lm_for_training(
-            training_config,
-            model_name=model_name,
-            train_config=train_config,
-        )
+    model, processor = load_training_model(
+        training_config,
+        train_config,
+        is_vlm=is_vlm,
+        enable_rocm_text_fa2=True,
+    )
 
     model_runtime = resolve_model_runtime(
         model,
@@ -187,7 +172,12 @@ def sft_run(
         config_cls=TrainingArguments,
     )
     if is_vlm:
-        _set_vlm_max_steps(filtered, train_dataset)
+        set_vlm_max_steps(
+            filtered,
+            train_dataset,
+            default_batch_size=4,
+            default_epochs=3,
+        )
     default_eval_batch_size(filtered)
 
     tracker = init_tracking_from_config(
@@ -224,10 +214,9 @@ def sft_run(
         execution_plan=execution_plan,
     )
 
-    if adapter_path:
-        model = load_peft_adapter(model, adapter_path)
-    elif peft_config:
-        model = apply_peft_to_model(model, peft_config)
+    model = configure_peft_model(
+        model, peft_config=peft_config, adapter_path=adapter_path
+    )
     if is_vlm and train_config.get("freeze_vision_encoder", False):
         freeze_vlm_modules(model, ["model.vision_tower"])
     finalize_qat_after_peft(model)
@@ -317,17 +306,3 @@ def sft_run(
             )
     finish_tracker(tracker)
     return result
-
-
-def _set_vlm_max_steps(filtered: dict, train_dataset) -> None:
-    batch_size = filtered.get("per_device_train_batch_size", 4)
-    accumulation = filtered.get("gradient_accumulation_steps", 1)
-    epochs = filtered.pop("num_train_epochs", 3)
-    max_steps = filtered.get("max_steps")
-    if max_steps is None or max_steps < 1:
-        steps_per_epoch = math.ceil(len(train_dataset) / batch_size)
-        filtered["max_steps"] = max(1, int(steps_per_epoch * epochs // accumulation))
-    else:
-        filtered["max_steps"] = int(max_steps)
-    if not filtered.get("dataloader_num_workers", 0):
-        filtered.pop("dataloader_prefetch_factor", None)

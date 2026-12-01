@@ -1,12 +1,12 @@
 import pytest
 
 from liquid_finetune.config import DatasetConfig, JobConfig, materialize_job_config
-from liquid_finetune.training import TRAINING_LOOP_TARGETS, resolve_training_loop
-from liquid_finetune.training.types import objective_name
+from liquid_finetune.training import TRAINING_OBJECTIVES, resolve_training_loop
+from liquid_finetune.training.objectives import objective_name
 
 
 def test_training_targets_are_objectives_not_model_variants():
-    assert set(TRAINING_LOOP_TARGETS) == {
+    assert set(TRAINING_OBJECTIVES) == {
         "sft",
         "dpo",
         "kto",

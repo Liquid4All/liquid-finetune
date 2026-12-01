@@ -61,15 +61,17 @@ def load_eval_processor(model_ref: str, *, modality: str):
     raise ValueError(f"Unsupported eval modality: {modality!r}")
 
 
+def _config_dict(config) -> dict:
+    if hasattr(config, "model_dump"):
+        return config.model_dump(exclude_none=True)
+    return dict(config or {})
+
+
 def create_vllm_backend(model_ref: str, backend_config):
     from liquid_finetune.evaluation.backend import VLLMInProcessBackend
     from liquid_finetune.checkpointing.model_loading import _resolve_model_id
 
-    cfg = (
-        backend_config.model_dump(exclude_none=True)
-        if hasattr(backend_config, "model_dump")
-        else dict(backend_config or {})
-    )
+    cfg = _config_dict(backend_config)
     return VLLMInProcessBackend(
         model_path=_resolve_model_id(model_ref),
         tensor_parallel_size=int(cfg.get("tensor_parallel_size", 1)),
@@ -83,11 +85,7 @@ def create_vllm_backend(model_ref: str, backend_config):
 def create_llama_cpp_backend(model_ref: str, backend_config):
     from liquid_finetune.evaluation.backend import LlamaCppServerBackend
 
-    cfg = (
-        backend_config.model_dump(exclude_none=True)
-        if hasattr(backend_config, "model_dump")
-        else dict(backend_config or {})
-    )
+    cfg = _config_dict(backend_config)
     return LlamaCppServerBackend(
         model_path=model_ref,
         base_url=cfg.get("base_url"),
@@ -107,11 +105,7 @@ def create_llama_cpp_backend(model_ref: str, backend_config):
 def create_openai_backend(model_ref: str, backend_config):
     from liquid_finetune.inference import OpenAICompatibleBackend
 
-    cfg = (
-        backend_config.model_dump(exclude_none=True)
-        if hasattr(backend_config, "model_dump")
-        else dict(backend_config or {})
-    )
+    cfg = _config_dict(backend_config)
     backend_type = cfg.get("type", "openai")
     base_url = cfg.get("base_url")
     if backend_type == "openrouter" and not base_url:

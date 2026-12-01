@@ -1,16 +1,10 @@
 from __future__ import annotations
 
-import logging
-
-from peft import LoraConfig
-from transformers import PreTrainedModel
 from trl import GRPOConfig, GRPOTrainer
 
 from liquid_finetune.checkpointing.callback import LiquidCheckpointCallback
 from liquid_finetune.checkpointing.model_loading import (
     is_moe_model,
-    load_model,
-    load_vlm_model,
 )
 from liquid_finetune.quantization.qat import (
     finalize_qat_after_peft,
@@ -22,11 +16,10 @@ from liquid_finetune.training.default_configs.grpo_configs import (
     GRPO_EXCLUDED_KEYS,
 )
 from liquid_finetune.training.peft.peft import (
-    apply_peft_to_model,
-    load_peft_adapter,
+    configure_peft_model,
     merge_and_save_peft_model,
 )
-from liquid_finetune.training.types import is_vision_dataset
+from liquid_finetune.training.objectives import is_vision_dataset
 from liquid_finetune.training.utils.benchmarking import add_benchmark_callback
 from liquid_finetune.training.utils.config_filter import (
     VLM_RUNTIME_EXCLUDED_KEYS,
@@ -43,9 +36,10 @@ from liquid_finetune.training.utils.trainer_lifecycle import run_training_safely
 from liquid_finetune.training.utils.trainer_mixins import ModelFeatureTrainerMixin
 from liquid_finetune.training.utils.vlm_grpo import VLMGRPOFeatureMixin
 from liquid_finetune.training.utils.vlm_optimizer import resolve_vlm_lr_multipliers
-from liquid_finetune.training.utils.worker_setup import init_tracking_from_config
-
-logger = logging.getLogger(__name__)
+from liquid_finetune.training.utils.worker_setup import (
+    init_tracking_from_config,
+    load_training_model,
+)
 
 
 class LFMGRPOTrainer(
@@ -55,19 +49,6 @@ class LFMGRPOTrainer(
     GRPOTrainer,
 ):
     """One GRPO trainer with optional vision behavior."""
-
-
-def _apply_grpo_peft(
-    model: PreTrainedModel,
-    *,
-    peft_config: LoraConfig | None,
-    adapter_path: str | None,
-) -> PreTrainedModel:
-    if adapter_path:
-        return load_peft_adapter(model, adapter_path)
-    if peft_config:
-        return apply_peft_to_model(model, peft_config)
-    return model
 
 
 def train(context):
@@ -86,7 +67,6 @@ def grpo_run(
     prepare_trainer=lambda trainer: trainer,
 ):
     peft_config = training_config.get("peft_config")
-    model_name = training_config.get("model_name", "")
     job_name = training_config.get("job_name", "liquid-ft-run")
     train_config = training_config.get("train_config", {})
     is_vlm = is_vision_dataset(training_config.get("dataset_type"))
@@ -119,21 +99,9 @@ def grpo_run(
         **filtered,
     )
 
-    if is_vlm:
-        model, processor = load_vlm_model(
-            model_name,
-            min_image_tokens=train_config.get("min_image_tokens"),
-            max_image_tokens=train_config.get("max_image_tokens"),
-            do_image_splitting=train_config.get("do_image_splitting", True),
-        )
-    else:
-        model, processor = load_model(
-            model_name,
-            model_config=training_config.get("model_config"),
-            chat_template=train_config.get("chat_template"),
-            chat_template_path=train_config.get("chat_template_path"),
-            trust_remote_code=bool(train_config.get("trust_remote_code", False)),
-        )
+    model, processor = load_training_model(
+        training_config, train_config, is_vlm=is_vlm
+    )
     if is_moe_model(model):
         raise ValueError("GRPO for MoE models is not supported yet")
 
@@ -149,7 +117,7 @@ def grpo_run(
     tokenizer.padding_side = "left"
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    model = _apply_grpo_peft(
+    model = configure_peft_model(
         model,
         peft_config=peft_config,
         adapter_path=adapter_path,

@@ -15,8 +15,13 @@ from liquid_finetune.distribution.plan import (
     write_run_manifest,
 )
 from liquid_finetune.distribution.parallelism import mesh_shape
-from liquid_finetune.distribution.runtime import local_runtime
-from liquid_finetune.training import TRAINING_LOOP_TARGETS
+from liquid_finetune.distribution.runtime import (
+    build_worker_config,
+    local_runtime,
+    resolve_dataset_type,
+    resolve_worker_plan,
+)
+from liquid_finetune.training import TRAINING_OBJECTIVES
 
 
 pytestmark = pytest.mark.configs
@@ -322,6 +327,47 @@ def test_local_runtime_preparation_is_identity():
     assert runtime.prepare_trainer(marker) is marker
 
 
+def test_worker_config_normalizes_model_variants_once():
+    config = build_worker_config(
+        {
+            "training_type": "vlm_dpo",
+            "model_name": "model",
+            "dataset": object(),
+        },
+        {"output_dir": "run"},
+        "vlm_dpo",
+    )
+
+    assert config["training_type"] == "dpo"
+    assert config["dataset_type"] == "vlm_dpo"
+    assert config["train_config"] == {"output_dir": "run"}
+
+
+def test_worker_plan_replans_when_runtime_world_size_changes():
+    job = _job(ray_config={"num_workers": 4})
+    provisional = resolve_execution(job, target="modal:h100")
+
+    plan = resolve_worker_plan(
+        job,
+        job["training_config"],
+        world_size=2,
+        execution_plan=provisional,
+    )
+
+    assert plan.world_size == 2
+    assert plan.target == "modal:h100"
+
+
+def test_dataset_type_prefers_materialized_loader_metadata():
+    job = {
+        "training_type": "sft",
+        "dataset_type": "sft",
+        "dataset": type("Dataset", (), {"dataset_type": "vlm_sft"})(),
+    }
+
+    assert resolve_dataset_type(job) == "vlm_sft"
+
+
 def test_runtime_probe_is_yaml_serializable():
     import yaml
 
@@ -329,16 +375,24 @@ def test_runtime_probe_is_yaml_serializable():
 
 
 def test_every_training_type_uses_context_entrypoint():
-    assert TRAINING_LOOP_TARGETS
-    assert {attribute for _, attribute in TRAINING_LOOP_TARGETS.values()} == {"train"}
+    training_dir = Path(__file__).parents[2] / "src/liquid_finetune/training"
+    for objective in TRAINING_OBJECTIVES:
+        tree = ast.parse((training_dir / f"{objective}.py").read_text())
+        entrypoints = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "train"
+        ]
+        assert len(entrypoints) == 1
+        assert [argument.arg for argument in entrypoints[0].args.args] == ["context"]
 
 
 def test_objective_modules_do_not_import_deployment_backends():
     training_dir = Path(__file__).parents[2] / "src/liquid_finetune/training"
     banned = ("ray", "modal", "slurm")
     violations = []
-    for module_name, _ in TRAINING_LOOP_TARGETS.values():
-        path = training_dir / f"{module_name.rsplit('.', 1)[-1]}.py"
+    for objective in TRAINING_OBJECTIVES:
+        path = training_dir / f"{objective}.py"
         tree = ast.parse(path.read_text())
         for node in ast.walk(tree):
             names = []
@@ -357,8 +411,8 @@ def test_objective_modules_do_not_import_deployment_backends():
 def test_objective_modules_do_not_import_runtime_modules():
     training_dir = Path(__file__).parents[2] / "src/liquid_finetune/training"
     violations = []
-    for module_name, _ in TRAINING_LOOP_TARGETS.values():
-        path = training_dir / f"{module_name.rsplit('.', 1)[-1]}.py"
+    for objective in TRAINING_OBJECTIVES:
+        path = training_dir / f"{objective}.py"
         tree = ast.parse(path.read_text())
         for node in ast.walk(tree):
             if not isinstance(node, ast.ImportFrom) or not node.module:

@@ -59,6 +59,19 @@ def load_peft_adapter(model: PreTrainedModel, adapter_path: str) -> PreTrainedMo
     return peft_model
 
 
+def configure_peft_model(
+    model: PreTrainedModel,
+    *,
+    peft_config: LoraConfig | None,
+    adapter_path: str | None,
+) -> PreTrainedModel:
+    if adapter_path:
+        return load_peft_adapter(model, adapter_path)
+    if peft_config:
+        return apply_peft_to_model(model, peft_config)
+    return model
+
+
 def merge_and_save_peft_model(
     model: PreTrainedModel,
     tokenizer_or_processor: AutoTokenizer | ProcessorMixin,

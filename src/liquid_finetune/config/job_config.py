@@ -8,7 +8,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 from liquid_finetune.data_loading.dataset_loader import DatasetLoader
 from liquid_finetune.evaluation.async_eval_config import AsyncEvalConfig
-from liquid_finetune.training.types import objective_name
+from liquid_finetune.training.objectives import objective_name
 
 TrainingType = Literal[
     "sft",

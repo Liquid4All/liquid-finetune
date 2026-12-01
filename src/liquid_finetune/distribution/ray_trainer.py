@@ -44,8 +44,13 @@ from liquid_finetune.distribution.data_sharding import (
 from liquid_finetune.distribution.distributed_configs import (
     strip_distributed_training_config,
 )
-from liquid_finetune.distribution.plan import ExecutionPlan, resolve_execution
-from liquid_finetune.distribution.runtime import ray_worker_main
+from liquid_finetune.distribution.runtime import (
+    build_worker_config,
+    load_preprocessing_tokenizer,
+    ray_worker_main,
+    resolve_dataset_type,
+    resolve_worker_plan,
+)
 from liquid_finetune.distribution.vllm_server import (
     resolve_server_host,
     resolve_vllm_rollout_plan,
@@ -59,9 +64,9 @@ from liquid_finetune.rl.judge import (
 )
 from liquid_finetune.training import (
     TRAINING_DATASETS_TO_SPLIT,
-    TRAINING_LOOP_TARGETS,
+    TRAINING_OBJECTIVES,
 )
-from liquid_finetune.training.types import objective_name, pretokenizes_text
+from liquid_finetune.training.objectives import objective_name
 from liquid_finetune.training.utils.logging import print_next_steps_panel
 
 
@@ -305,10 +310,10 @@ def _ray_trainer(job_config: dict, execution_plan, server_handles):
         num_workers=num_workers,
     )
 
-    if objective not in TRAINING_LOOP_TARGETS:
+    if objective not in TRAINING_OBJECTIVES:
         raise ValueError(
             f"Invalid training type: {training_type}. "
-            f"Available: {list(TRAINING_LOOP_TARGETS)}"
+            f"Available: {list(TRAINING_OBJECTIVES)}"
         )
 
     print("[ray-trainer] Building Ray datasets", flush=True)
@@ -318,27 +323,17 @@ def _ray_trainer(job_config: dict, execution_plan, server_handles):
     # DPO and unpacked SFT stay lazy; global BFD packing necessarily
     # materializes the tokenized SFT corpus once.
     dataset_config = job_config["dataset"]
-    dataset_type = job_config.get("dataset_type")
-    if isinstance(dataset_config, DatasetLoader):
-        dataset_type = dataset_config.dataset_type
-    elif dataset_type is None and training_type.startswith("vlm_"):
-        dataset_type = training_type
-    use_pretokenize = pretokenizes_text(training_type, dataset_type)
-    tokenizer = None
-    if use_pretokenize:
-        tokenizer = load_tokenizer(
-            job_config["model_name"],
-            chat_template=training_config.get("chat_template"),
-            chat_template_path=training_config.get("chat_template_path"),
-            trust_remote_code=bool(training_config.get("trust_remote_code", False)),
-        )
+    dataset_type = resolve_dataset_type(job_config)
+    tokenizer = load_preprocessing_tokenizer(
+        job_config, training_config, dataset_type
+    )
 
     if isinstance(dataset_config, DatasetLoader):
         # Pre-tokenize SFT/DPO; retrieval, VLM, and GRPO pass raw rows through.
         train_ds, eval_ds = create_ray_datasets(
             dataset_config,
-            tokenizer=tokenizer if use_pretokenize else None,
-            training_config=training_config if use_pretokenize else None,
+            tokenizer=tokenizer,
+            training_config=training_config if tokenizer is not None else None,
         )
         datasets = {"train": train_ds}
         if eval_ds is not None:
@@ -358,21 +353,7 @@ def _ray_trainer(job_config: dict, execution_plan, server_handles):
     # ==== 3. Configure distributed training ====
     # EP ranks receive the same logical batch. All split datasets are padded by
     # at most one row per shard so Ray does not silently drop remainders.
-    train_loop_config = {
-        "training_type": objective,
-        "dataset_type": dataset_type,
-        "model_name": job_config["model_name"],
-        "job_name": job_config.get("job_name", "liquid-ft-run"),
-        "train_config": training_config,
-        "peft_config": job_config["peft_config"],
-        "model_config": job_config.get("model_config"),
-        "benchmark_configs": job_config.get("benchmark_configs"),
-        "rewards": rewards_cfg,
-        "async_eval": job_config.get("async_eval"),
-        "rl_env": job_config.get("rl_env"),
-        "grpo_rollout": job_config.get("grpo_rollout"),
-        "config_dir": job_config.get("config_dir"),
-    }
+    train_loop_config = build_worker_config(job_config, training_config, dataset_type)
 
     moe_training = training_config.get("moe_training", {})
     ep_size = moe_training.get("expert_parallel_size", 1) or 1
@@ -430,27 +411,12 @@ def _ray_trainer(job_config: dict, execution_plan, server_handles):
             f"{train_loop_config['async_eval_server_url']}; training on {train_gpu_ids}"
         )
 
-    serialized_plan = job_config.get("_execution_plan")
-    plan = (
-        execution_plan
-        or (ExecutionPlan.from_dict(serialized_plan) if serialized_plan else None)
-        or resolve_execution(
-            {
-                **job_config,
-                "training_config": training_config,
-                "ray_config": {**(ray_config or {}), "num_workers": num_workers},
-            }
-        )
+    plan = resolve_worker_plan(
+        job_config,
+        training_config,
+        world_size=num_workers,
+        execution_plan=execution_plan,
     )
-    if plan.world_size != num_workers:
-        plan = resolve_execution(
-            {
-                **job_config,
-                "training_config": training_config,
-                "ray_config": {**(ray_config or {}), "num_workers": num_workers},
-            },
-            target=plan.target,
-        )
     train_loop_config["_execution_plan"] = plan.to_dict()
 
     scale_config = build_scaling_config(

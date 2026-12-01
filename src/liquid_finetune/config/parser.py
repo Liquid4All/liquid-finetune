@@ -21,7 +21,7 @@ from liquid_finetune.config.job_config import (
 )
 from liquid_finetune.data_loading.dataset_loader import DatasetLoader
 from liquid_finetune.training.default_configs import PEFT_DEFAULTS, TRAINING_DEFAULTS
-from liquid_finetune.training.types import objective_name
+from liquid_finetune.training.objectives import objective_name
 
 logger = logging.getLogger(__name__)
 
