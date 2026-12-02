@@ -105,3 +105,55 @@ def test_local_loader_reads_only_the_requested_split(split_dir):
 def test_local_loader_applies_a_slice_of_the_requested_split(split_dir):
     sliced = _load(_Loader(), str(split_dir), None, "train[:2]")
     assert len(sliced) == 2 and set(sliced["text"]) <= {"t0", "t1", "t2"}
+
+
+def _recorded_read_parquet(monkeypatch):
+    """Replace ray.data.read_parquet with a recorder, so the Ray path is tested without starting Ray."""
+    from unittest.mock import MagicMock
+
+    reads = []
+
+    def read_parquet(paths, *args, **kwargs):
+        reads.append(paths)
+        return MagicMock()
+
+    monkeypatch.setattr("ray.data.read_parquet", read_parquet)
+    return reads
+
+
+def test_ray_loader_reads_only_the_requested_splits_shards(split_dir, monkeypatch):
+    from liquid_finetune.data_loading.dataset_loader import DatasetLoader
+
+    reads = _recorded_read_parquet(monkeypatch)
+    loader = DatasetLoader(str(split_dir), dataset_type="sft", test_size=None)
+    loader.to_ray_dataset(split="train")
+    loader.to_ray_dataset(split="validation")
+    assert [[p.rsplit("/", 1)[-1] for p in paths] for paths in reads] == [
+        ["train-00000-of-00002.parquet", "train-00001-of-00002.parquet"],
+        ["validation-00000-of-00001.parquet"],
+    ]
+
+
+def test_ray_loader_still_reads_plain_shard_directories_whole(tmp_path, monkeypatch):
+    from liquid_finetune.data_loading.dataset_loader import DatasetLoader
+
+    _write(tmp_path / "part-0.parquet", ["a"])
+    _write(tmp_path / "part-1.parquet", ["b"])
+    reads = _recorded_read_parquet(monkeypatch)
+    loader = DatasetLoader(str(tmp_path), dataset_type="sft", test_size=None)
+    loader.to_ray_dataset(split="train")
+    loader.to_ray_dataset(split="validation")
+    assert [[p.rsplit("/", 1)[-1] for p in paths] for paths in reads] == [
+        ["part-0.parquet", "part-1.parquet"]
+    ] * 2
+
+
+def test_quick_validation_samples_the_requested_splits_shard(split_dir):
+    from liquid_finetune.data_loading.validate_dataset_format import (
+        _load_sample_dataset,
+    )
+
+    validation = _load_sample_dataset(str(split_dir), None, "validation", 10)
+    train = _load_sample_dataset(str(split_dir), None, "train", 10)
+    assert validation["text"] == ["v0"]
+    assert set(train["text"]) <= {"t0", "t1", "t2"}
