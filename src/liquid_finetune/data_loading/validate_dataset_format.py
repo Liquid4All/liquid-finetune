@@ -44,6 +44,74 @@ def find_local_files(dataset_path: str, *patterns: str) -> list[Path]:
     return sorted(matches)
 
 
+# File-name prefixes Hugging Face datasets maps to each split.
+_SPLIT_NAME_ALIASES = {
+    "train": ("train", "training"),
+    "validation": ("validation", "valid", "val", "dev"),
+    "test": ("test", "testing", "eval", "evaluation"),
+}
+
+
+def _file_split_prefix(file: Path, aliases: tuple[str, ...]) -> bool:
+    name = file.name.lower()
+    return any(
+        name == alias or name.startswith((f"{alias}-", f"{alias}_", f"{alias}."))
+        for alias in aliases
+    )
+
+
+def _split_label(file: Path) -> str | None:
+    """The split a shard file is named for (``train``, ``validation``, ``test``), if any."""
+    for split_name, aliases in _SPLIT_NAME_ALIASES.items():
+        if _file_split_prefix(file, aliases):
+            return split_name
+    return None
+
+
+def split_shards(files: list[Path], split: str | None) -> list[Path] | None:
+    """Return the shards named for ``split`` (``train-*.parquet``, ``validation-*``...).
+
+    A directory such as ``train-00000.parquet`` + ``validation-00000.parquet``
+    holds two splits; reading every file would train on the validation rows and
+    evaluate on the training rows. A shard named exactly for the split wins over
+    its aliases (``validation-*`` over ``dev-*``).
+
+    Returns ``None`` when the directory is not split-labelled for the request, so
+    it is read whole: plain shard directories (``part-*``) and directories that
+    hold a single split under another name (e.g. only ``test-*`` shards used as
+    the dataset). Raises when it holds several splits but none is the requested
+    one, or when several aliases of the requested split match, rather than
+    guessing which rows to read.
+    """
+    if not split or not files or "+" in split:
+        return None
+    split_name = split.split("[", 1)[0].strip().lower()
+    exact = [file for file in files if _file_split_prefix(file, (split_name,))]
+    if exact:
+        return exact
+    aliases = _SPLIT_NAME_ALIASES.get(split_name, (split_name,))
+    selected = [file for file in files if _file_split_prefix(file, aliases)]
+    if selected:
+        matched = sorted(
+            alias
+            for alias in aliases
+            if any(_file_split_prefix(file, (alias,)) for file in selected)
+        )
+        if len(matched) > 1:
+            raise ValueError(
+                f"Shards for split {split_name!r} match several names {matched}; "
+                f"rename them to use one (e.g. '{split_name}-*.parquet')."
+            )
+        return selected
+    labels = sorted({label for file in files if (label := _split_label(file))})
+    if len(labels) > 1:
+        raise ValueError(
+            f"No shards are named for split {split_name!r}; the directory holds "
+            f"splits {labels}."
+        )
+    return None
+
+
 def get_source_type(dataset_path: str) -> str:
     """Determine the source type for display and loading logic."""
     expanded_path = Path(dataset_path).expanduser()
@@ -181,6 +249,7 @@ def _load_sample_dataset(
                         raise ValueError(
                             f"No parquet files found in directory: {dataset_path}"
                         )
+                    parquet_files = split_shards(parquet_files, split) or parquet_files
                     pf = pq.ParquetFile(parquet_files[0])
                     batch = next(pf.iter_batches(batch_size=num_samples))
                     return Dataset.from_pandas(batch.to_pandas())
