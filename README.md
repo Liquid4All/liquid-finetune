@@ -1030,51 +1030,6 @@ of 1e-6, like GRPO; values up to about 1e-5 are common for full fine-tuning.
 Prompt-only data has no completions to score, so `eval_strategy` defaults to
 `"no"`; track progress with `evals:` benchmarks.
 
-### Offline On-Policy Rounds
-
-When vLLM cannot run next to training, alternate sampling and off-policy
-distillation instead. Each round samples completions from the current student
-into an SFT dataset, then runs `distill` on them with reverse KL:
-
-```bash
-uv run liquid-sample-completions \
-  --model /path/to/current/student \
-  --dataset prompts.jsonl \
-  --chat-template-path job_configs/chat_templates/lfm2_chat_template.jinja \
-  --max-tokens 512 \
-  --output data/round_1.jsonl
-```
-
-```yaml
-model_name: "/path/to/current/student"
-training_type: "distill"
-
-dataset:
-  path: "data/round_1.jsonl"
-  type: "sft"
-
-training_config:
-  extends: "DEFAULT_DISTILL"
-  teacher_model_name_or_path: "LFM2-2.6B"
-  chat_template_path: "chat_templates/lfm2_chat_template.jinja"
-  beta: 1.0
-  lmbda: 0.0
-  assistant_only_loss: false
-  completion_only_loss: true
-```
-
-`liquid-sample-completions` reads a local `.jsonl`, `.json`, `.parquet`, or
-`.csv` file or a Hub dataset, renders each prompt (a `prompt` column, or
-`messages` without the final assistant turn) with the model's chat template,
-samples `--num-samples` completions per prompt with vLLM (temperature 1.0 by
-default), and writes one `messages` row per completion. Completions that hit
-`--max-tokens` are dropped unless `--keep-truncated` is set.
-`completion_only_loss: true` restricts the loss to the sampled final turn when
-prompts contain earlier assistant turns. Repeat with each newly trained
-student. Samples go stale as soon as the student changes, so keep rounds
-short (one epoch over a fresh sample) and match `--max-tokens` and the chat
-template to the training config.
-
 ## Evaluation
 
 Run benchmarks during training at every `eval_steps` by adding an `evals:`
