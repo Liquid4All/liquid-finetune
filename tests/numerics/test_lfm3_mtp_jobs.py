@@ -76,6 +76,46 @@ def test_a_start_point_is_reused_only_for_identical_settings(tmp_path):
     assert not _matches(start, request)
 
 
+@pytest.mark.parametrize(
+    ("model_type", "auto_class", "processor_calls"),
+    [
+        ("lfm3", "AutoModelForCausalLM", 0),
+        ("lfm3_vl", "AutoModelForImageTextToText", 1),
+    ],
+)
+def test_job_warms_remote_code_before_ray_workers_load_it(
+    tmp_path, monkeypatch, model_type, auto_class, processor_calls
+):
+    import transformers
+    from transformers import dynamic_module_utils
+
+    from liquid_finetune.models.lfm3_mtp.job_setup import _warm_remote_code_cache
+
+    start = tmp_path / "mtp_start"
+    start.mkdir()
+    class_ref = "modeling_mtp.Model"
+    (start / "config.json").write_text(
+        json.dumps({"model_type": model_type, "auto_map": {auto_class: class_ref}})
+    )
+    loaded = []
+    processors = []
+    monkeypatch.setattr(
+        dynamic_module_utils,
+        "get_class_from_dynamic_module",
+        lambda ref, path: loaded.append((ref, path)),
+    )
+    monkeypatch.setattr(
+        transformers.AutoProcessor,
+        "from_pretrained",
+        lambda path, **kwargs: processors.append((path, kwargs)),
+    )
+
+    _warm_remote_code_cache(start)
+
+    assert loaded == [(class_ref, str(start))]
+    assert len(processors) == processor_calls
+
+
 @pytest.mark.parametrize("damaged", ['{"request": {"sour', "", "[]", "null"])
 def test_a_damaged_manifest_means_the_start_point_is_rebuilt(tmp_path, damaged):
     from liquid_finetune.models.lfm3_mtp.job_setup import _matches
@@ -135,10 +175,12 @@ def test_evaluator_loads_images_one_prompt_at_a_time(tmp_path):
     assert _content_item(item, False) is None  # text-only models drop images
     turns = [{"role": "user", "content": [item, {"type": "text", "text": "?"}]}]
     opened = _open_images(turns)
-    assert isinstance(opened[0]["content"][0]["image"], Image.Image)
+    image = opened[0]["content"][0]["image"]
+    assert isinstance(image, Image.Image)
     assert turns[0]["content"][0]["image"] == str(
         path
     )  # the source prompt is unchanged
+    image.close()
 
 
 def test_evaluator_joins_relative_image_paths_to_the_image_root(tmp_path):
@@ -154,5 +196,8 @@ def test_evaluator_joins_relative_image_paths_to_the_image_root(tmp_path):
         turns = [{"role": "user", "content": [{"type": "image", "image": str(path)}]}]
         return _open_images(turns, root)[0]["content"][0]["image"]
 
-    assert first_image("pics/a.png", str(tmp_path)).size == (8, 8)
-    assert first_image(tmp_path / "abs.png", str(tmp_path / "elsewhere")).size == (8, 8)
+    relative = first_image("pics/a.png", str(tmp_path))
+    absolute = first_image(tmp_path / "abs.png", str(tmp_path / "elsewhere"))
+    assert relative.size == absolute.size == (8, 8)
+    relative.close()
+    absolute.close()

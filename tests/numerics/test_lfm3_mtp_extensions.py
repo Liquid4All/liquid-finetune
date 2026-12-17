@@ -1,168 +1,27 @@
 """Extensions of the base MTP tests: LFM3-VL, 1-5 draft modules, batching edge cases, preparation."""
 
 import json
-import shutil
 import sys
 
 import pytest
 import torch
-from safetensors.torch import save_file
-from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+from lfm3_mtp_fixtures import load_mtp as _load_mtp
+from lfm3_mtp_fixtures import load_vl_mtp as _load_vl_mtp
+from lfm3_mtp_fixtures import make_tiny_lfm3, make_tiny_lfm3_vl
+from lfm3_mtp_fixtures import vl_batch as _vl_batch
 
 from liquid_finetune.models.lfm3_mtp import prepare_lfm3_mtp_checkpoint
-
-LFM3_REPO = "LiquidAI/LFM3-1.7B"
-LFM3_REVISION = "1da06bec6a819da10b54c67e5c90972b46d81871"
-LFM3_FILES = (
-    "config.json",
-    "configuration_lfm3.py",
-    "modeling_lfm3.py",
-    "lfm3_conv.py",
-)
-LAYER_TYPES = ["conv", "full_attention", "conv", "sliding_attention"]
 
 
 @pytest.fixture(scope="module")
 def tiny_lfm3(tmp_path_factory):
-    """A 4-layer LFM3 built from the published remote code (no weights downloaded)."""
-    hub = pytest.importorskip("huggingface_hub")
-    root = tmp_path_factory.mktemp("tiny_lfm3")
-    try:
-        for name in LFM3_FILES:
-            shutil.copy(
-                hub.hf_hub_download(LFM3_REPO, name, revision=LFM3_REVISION),
-                root / name,
-            )
-    except Exception as exc:  # offline or Hub unavailable
-        pytest.skip(f"LFM3 remote code unavailable: {exc}")
-    config = json.loads((root / "config.json").read_text())
-    config.update(
-        num_hidden_layers=len(LAYER_TYPES),
-        layer_types=LAYER_TYPES,
-        hidden_size=64,
-        intermediate_size=128,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-    )
-    (root / "config.json").write_text(json.dumps(config))
-    # Build through the dynamic classes, not AutoModel: Auto registration would
-    # pin Lfm3Config to Lfm3ForCausalLM for the rest of the process.
-    config_cls = get_class_from_dynamic_module(
-        "configuration_lfm3.Lfm3Config", str(root)
-    )
-    model_cls = get_class_from_dynamic_module(
-        "modeling_lfm3.Lfm3ForCausalLM", str(root)
-    )
-    torch.manual_seed(0)
-    model = model_cls(config_cls.from_pretrained(str(root)))
-    state = {k: v for k, v in model.state_dict().items() if k != "lm_head.weight"}
-    save_file(state, str(root / "model.safetensors"), metadata={"format": "pt"})
-    return root
-
-
-def _load_mtp(model_dir):
-    cls = get_class_from_dynamic_module(
-        "modeling_lfm3_mtp.Lfm3ForCausalLMWithMTP", str(model_dir)
-    )
-    # What AutoModelForCausalLM does for remote code; save_pretrained relies on it
-    # to copy the modeling files next to the weights.
-    cls.register_for_auto_class("AutoModelForCausalLM")
-    return cls.from_pretrained(str(model_dir), dtype=torch.float32)
-
-
-LFM3_VL_REPO = "LiquidAI/LFM3-VL-2B"
-LFM3_VL_REVISION = "23387beda43c60310348e83e25f78f33c3140d3a"
-LFM3_VL_FILES = (
-    "config.json",
-    "configuration_lfm3.py",
-    "configuration_lfm3_vl.py",
-    "modeling_lfm3.py",
-    "modeling_lfm3_vl.py",
-    "lfm3_conv.py",
-)
-VL_PATCH_SIZE, VL_TEMPORAL_PATCH, VL_MERGE = 16, 2, 2
+    return make_tiny_lfm3(tmp_path_factory)
 
 
 @pytest.fixture(scope="module")
 def tiny_lfm3_vl(tmp_path_factory):
-    """A tiny LFM3-VL (4-layer text, 2-layer vision) from the published remote code."""
-    hub = pytest.importorskip("huggingface_hub")
-    root = tmp_path_factory.mktemp("tiny_lfm3_vl")
-    try:
-        for name in LFM3_VL_FILES:
-            shutil.copy(
-                hub.hf_hub_download(LFM3_VL_REPO, name, revision=LFM3_VL_REVISION),
-                root / name,
-            )
-    except Exception as exc:  # offline or Hub unavailable
-        pytest.skip(f"LFM3-VL remote code unavailable: {exc}")
-    config = json.loads((root / "config.json").read_text())
-    config["text_config"].update(
-        num_hidden_layers=len(LAYER_TYPES),
-        layer_types=LAYER_TYPES,
-        hidden_size=64,
-        intermediate_size=128,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-    )
-    config["vision_config"].update(
-        num_hidden_layers=2,
-        layer_types=["conv", "full_attention"],
-        hidden_size=32,
-        intermediate_size=64,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-    )
-    config["projector_hidden_size"] = 64
-    (root / "config.json").write_text(json.dumps(config))
-    config_cls = get_class_from_dynamic_module(
-        "configuration_lfm3_vl.Lfm3VlConfig", str(root)
-    )
-    model_cls = get_class_from_dynamic_module(
-        "modeling_lfm3_vl.Lfm3VlForConditionalGeneration", str(root)
-    )
-    torch.manual_seed(0)
-    model = model_cls(config_cls.from_pretrained(str(root)))
-    state = {k: v for k, v in model.state_dict().items() if k != "lm_head.weight"}
-    save_file(state, str(root / "model.safetensors"), metadata={"format": "pt"})
-    return root
-
-
-def _vl_batch(model_dir):
-    """Two rows: text, one 4x4-patch image (-> 4 image tokens), more text; labels on text only."""
-    config = json.loads((model_dir / "config.json").read_text())
-    image_token = config["image_token_id"]
-    grid = torch.tensor([[1, 4, 4]])
-    n_image_tokens = int(grid.prod()) // VL_MERGE**2
-    patch_dim = 3 * VL_TEMPORAL_PATCH * VL_PATCH_SIZE**2
-    rows = []
-    for _ in range(2):
-        rows.append(
-            torch.cat(
-                [
-                    torch.randint(0, 1000, (3,)),
-                    torch.full((n_image_tokens,), image_token),
-                    torch.randint(0, 1000, (9,)),
-                ]
-            )
-        )
-    input_ids = torch.stack(rows)
-    labels = input_ids.clone()
-    labels[input_ids == image_token] = -100
-    return {
-        "input_ids": input_ids,
-        "labels": labels,
-        "pixel_values": torch.randn(2 * int(grid.prod()), patch_dim),
-        "image_grid_thw": grid.repeat(2, 1),
-    }
-
-
-def _load_vl_mtp(model_dir):
-    cls = get_class_from_dynamic_module(
-        "modeling_lfm3_vl_mtp.Lfm3VlForConditionalGenerationWithMTP", str(model_dir)
-    )
-    cls.register_for_auto_class("AutoModelForImageTextToText")
-    return cls.from_pretrained(str(model_dir), dtype=torch.float32)
+    return make_tiny_lfm3_vl(tmp_path_factory)
 
 
 def test_vl_heads_mode_writes_vl_auto_map(tiny_lfm3_vl, tmp_path):

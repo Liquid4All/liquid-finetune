@@ -8,8 +8,10 @@ model_name: "LiquidAI/LFM3-1.7B"
 training_type: "sft"
 
 mtp:
-  num_draft_tokens: 3 # 1-5 sequential draft modules
-  objective: "soft" # "hard" (labels) or "soft" (Soft-MTP)
+  # One to five sequential draft modules.
+  num_draft_tokens: 3
+  # "hard" uses labels; "soft" uses Soft-MTP.
+  objective: "soft"
 
 dataset:
   path: "HuggingFaceTB/smoltalk"

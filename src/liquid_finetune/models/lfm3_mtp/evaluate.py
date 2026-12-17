@@ -17,6 +17,7 @@ import pathlib
 
 import torch
 
+from liquid_finetune.data_loading.image_loader import load_image
 from liquid_finetune.models.lfm3_mtp.prepare import draft_count_arg
 
 logger = logging.getLogger(__name__)
@@ -94,10 +95,12 @@ def _open_images(turns: list[dict], image_root: str | None = None) -> list[dict]
 
     Relative paths are joined to ``image_root``, as a training job's dataset ``image_root`` does.
     """
-    from PIL import Image
 
     def path_of(item) -> str:
-        path = pathlib.PurePath(item["image"])
+        source = item["image"]
+        if isinstance(source, str) and source.startswith(("http://", "https://")):
+            return source
+        path = pathlib.PurePath(source)
         return (
             str(pathlib.Path(image_root) / path)
             if image_root and not path.is_absolute()
@@ -109,7 +112,7 @@ def _open_images(turns: list[dict], image_root: str | None = None) -> list[dict]
         content = turn["content"]
         if isinstance(content, list):
             content = [
-                {**item, "image": Image.open(path_of(item)).convert("RGB")}
+                {**item, "image": load_image(path_of(item))}
                 if item.get("type") == "image"
                 else item
                 for item in content
@@ -121,8 +124,16 @@ def _open_images(turns: list[dict], image_root: str | None = None) -> list[dict]
 def _encode(
     processor, turns, is_vlm: bool, device: str, image_root: str | None = None
 ) -> dict:
+    opened_images = []
     if is_vlm:
         turns = _open_images(turns, image_root)
+        opened_images = [
+            item["image"]
+            for turn in turns
+            if isinstance(turn["content"], list)
+            for item in turn["content"]
+            if item.get("type") == "image"
+        ]
     if not is_vlm and all(isinstance(t["content"], list) for t in turns):
         turns = [
             {
@@ -131,13 +142,17 @@ def _encode(
             }
             for t in turns
         ]
-    inputs = processor.apply_chat_template(
-        turns,
-        add_generation_prompt=True,
-        tokenize=True,
-        return_dict=True,
-        return_tensors="pt",
-    )
+    try:
+        inputs = processor.apply_chat_template(
+            turns,
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+        )
+    finally:
+        for image in opened_images:
+            image.close()
     return {k: v.to(device) for k, v in inputs.items() if torch.is_tensor(v)}
 
 

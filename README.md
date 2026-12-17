@@ -1105,12 +1105,16 @@ not change. Add an `mtp:` section to a job and `liquid-finetune` builds the
 start point on the training node, then trains it:
 
 ```yaml
-model_name: "LiquidAI/LFM3-1.7B"   # or LiquidAI/LFM3-VL-2B with training_type: vlm_sft
+# For LFM3-VL-2B, use training_type: vlm_sft.
+model_name: "LiquidAI/LFM3-1.7B"
 training_type: "sft"
 mtp:
-  num_draft_tokens: 3              # 1-5 sequential draft modules
-  objective: "soft"                # "hard" (labels) or "soft" (Soft-MTP)
-  train_backbone: false            # default: frozen backbone, draft modules only
+  # One to five sequential draft modules.
+  num_draft_tokens: 3
+  # "hard" uses labels; "soft" uses Soft-MTP.
+  objective: "soft"
+  # The backbone is frozen by default.
+  train_backbone: false
 ```
 
 See [`job_configs/lfm3_mtp_heads_example.yaml`](./job_configs/lfm3_mtp_heads_example.yaml).

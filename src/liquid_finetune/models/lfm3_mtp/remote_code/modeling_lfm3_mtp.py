@@ -13,7 +13,7 @@
 #
 # Config keys: mtp_num_hidden_layers (1), mtp_use_dedicated_embeddings (False), mtp_init_from_layer, mtp_loss_weight
 # (lambda), mtp_train_only (True = frozen backbone, MTP loss only; False = main loss + lambda * MTP loss),
-# mtp_joint_after_loss (joint mode only, default 3.0): while the running MTP loss (EMA over training forwards, per rank) is above
+# mtp_joint_after_loss (joint mode only, default 3.0): while the data-parallel mean MTP loss EMA is above
 # it, the MTP branch trains on DETACHED inputs (h_t, E[x_{t+1}], lm_head weight), so a freshly initialised head cannot push
 # its large early gradients into the backbone / tied embeddings; once the head is competent, full joint gradients. Resume-safe
 # (a resumed, trained head is below the threshold at its first step).
@@ -39,7 +39,7 @@
 # embeddings, the text config and the shared lm_head. `Lfm3ForCausalLMWithMTP` (text) and, in modeling_lfm3_vl_mtp.py,
 # `Lfm3VlForConditionalGenerationWithMTP` (vision-language) supply those; for the VLM the draft input E[x_{t+1}] is the
 # merged input embedding (image/video features at their placeholder positions), as in Qwen3.5-VL MTP. Weights are
-# top-level `mtp.*` / `mtp2.*` / `mtp3.*` for both, and mtp_* keys sit on the top-level config.
+# top-level `mtp.*` through `mtp5.*` for both, and mtp_* keys sit on the top-level config.
 # Inference / generation (no labels) runs the unchanged LFM3 forward. Training computes both cross-entropies over
 # supervised positions only, in checkpointed chunks, so no full-vocabulary logits are materialised.
 import contextlib
@@ -72,7 +72,7 @@ def _ce_sum(hidden, targets, weight):
     return F.cross_entropy(F.linear(hidden, weight).float(), targets, reduction="sum")
 
 
-def chunked_ce(hidden, targets, weight, chunk=4096):
+def chunked_ce(hidden, targets, weight, chunk=128):
     """Sum of token cross-entropies over positions with targets != -100, and their count."""
     keep = targets.ne(-100)
     hs, ys = hidden[keep], targets[keep]

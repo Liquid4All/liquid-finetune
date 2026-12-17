@@ -1,72 +1,23 @@
 """MTP start points for LFM3 (``liquid-prepare-mtp``) on a tiny random LFM3."""
 
 import json
-import shutil
 
 import pytest
 import torch
 import torch.nn.functional as F
-from safetensors.torch import save_file
-from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+from lfm3_mtp_fixtures import load_mtp as _load_mtp
+from lfm3_mtp_fixtures import make_tiny_lfm3
 
 from liquid_finetune.models.lfm3_mtp import prepare_lfm3_mtp_checkpoint
 from liquid_finetune.training.utils.causal_lm_loss import (
     install_memory_efficient_causal_lm_loss,
 )
 
-LFM3_REPO = "LiquidAI/LFM3-1.7B"
-LFM3_FILES = (
-    "config.json",
-    "configuration_lfm3.py",
-    "modeling_lfm3.py",
-    "lfm3_conv.py",
-)
-LAYER_TYPES = ["conv", "full_attention", "conv", "sliding_attention"]
-
 
 @pytest.fixture(scope="module")
 def tiny_lfm3(tmp_path_factory):
-    """A 4-layer LFM3 built from the published remote code (no weights downloaded)."""
-    hub = pytest.importorskip("huggingface_hub")
-    root = tmp_path_factory.mktemp("tiny_lfm3")
-    try:
-        for name in LFM3_FILES:
-            shutil.copy(hub.hf_hub_download(LFM3_REPO, name), root / name)
-    except Exception as exc:  # offline or Hub unavailable
-        pytest.skip(f"LFM3 remote code unavailable: {exc}")
-    config = json.loads((root / "config.json").read_text())
-    config.update(
-        num_hidden_layers=len(LAYER_TYPES),
-        layer_types=LAYER_TYPES,
-        hidden_size=64,
-        intermediate_size=128,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-    )
-    (root / "config.json").write_text(json.dumps(config))
-    # Build through the dynamic classes, not AutoModel: Auto registration would
-    # pin Lfm3Config to Lfm3ForCausalLM for the rest of the process.
-    config_cls = get_class_from_dynamic_module(
-        "configuration_lfm3.Lfm3Config", str(root)
-    )
-    model_cls = get_class_from_dynamic_module(
-        "modeling_lfm3.Lfm3ForCausalLM", str(root)
-    )
-    torch.manual_seed(0)
-    model = model_cls(config_cls.from_pretrained(str(root)))
-    state = {k: v for k, v in model.state_dict().items() if k != "lm_head.weight"}
-    save_file(state, str(root / "model.safetensors"), metadata={"format": "pt"})
-    return root
-
-
-def _load_mtp(model_dir):
-    cls = get_class_from_dynamic_module(
-        "modeling_lfm3_mtp.Lfm3ForCausalLMWithMTP", str(model_dir)
-    )
-    # What AutoModelForCausalLM does for remote code; save_pretrained relies on it
-    # to copy the modeling files next to the weights.
-    cls.register_for_auto_class("AutoModelForCausalLM")
-    return cls.from_pretrained(str(model_dir), dtype=torch.float32)
+    return make_tiny_lfm3(tmp_path_factory)
 
 
 def test_heads_mode_writes_config_and_mtp_tensors(tiny_lfm3, tmp_path):

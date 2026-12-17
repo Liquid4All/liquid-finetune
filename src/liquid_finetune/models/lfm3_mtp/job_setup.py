@@ -50,6 +50,28 @@ def _matches(start: pathlib.Path, request: dict) -> bool:
     return isinstance(saved, dict) and saved.get("request") == request
 
 
+def _warm_remote_code_cache(start: pathlib.Path) -> None:
+    """Populate Transformers' dynamic-module cache before Ray workers load it concurrently."""
+    config = json.loads((start / "config.json").read_text())
+    auto_map = config.get("auto_map", {})
+    auto_class = (
+        "AutoModelForImageTextToText"
+        if config.get("model_type") == "lfm3_vl"
+        else "AutoModelForCausalLM"
+    )
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    get_class_from_dynamic_module(auto_map[auto_class], str(start))
+    if auto_class == "AutoModelForImageTextToText":
+        # AutoProcessor also caches the custom processor, image processor and
+        # video processor modules. Their cache writes are not process-safe in
+        # Transformers, so four fresh Ray workers can otherwise import a
+        # partially copied module.
+        from transformers import AutoProcessor
+
+        AutoProcessor.from_pretrained(str(start), trust_remote_code=True)
+
+
 def prepare_mtp_job(job_config: ResolvedJobConfig) -> ResolvedJobConfig:
     """Point ``model_name`` at an MTP start point with ``mtp.num_draft_tokens`` modules."""
     mtp = job_config.mtp
@@ -72,6 +94,7 @@ def prepare_mtp_job(job_config: ResolvedJobConfig) -> ResolvedJobConfig:
             num_draft_tokens=request["num_draft_tokens"],
         )
         logger.info("MTP start point: %s", summary)
+    _warm_remote_code_cache(start)
     print(
         f"MTP: {mtp['num_draft_tokens']} draft token(s), {mtp['objective']} objective, "
         f"{'joint' if mtp['train_backbone'] else 'frozen backbone'}; start point {start}"
