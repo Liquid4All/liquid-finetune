@@ -222,9 +222,9 @@ Training uses Ray Train and Accelerate for distributed execution. SFT, DPO,
 distillation, VLM SFT, and VLM DPO automatically use the native Hugging Face
 Trainer when exactly one GPU is visible. Text and VLM GRPO and on-policy
 distillation use the native Trainer only for one-GPU `vllm_mode: colocate`
-runs. Set `LIQUID_LAUNCHER=ray` to force Ray. Unless `output_dir` is set, results are written to
-`outputs/{project_name}/{run_name}/`. Each run gets a unique name based on the
-model, dataset, learning rate, and timestamp.
+runs. Set `LIQUID_LAUNCHER=ray` to force Ray. Unless `output_dir` is set,
+results are written to `outputs/{project_name}/{run_name}/`. Each run gets a
+unique name based on the model, dataset, learning rate, and timestamp.
 
 Local Ray sessions size the object store from available memory and the selected
 temporary filesystem, with a conservative upper bound, and spill objects under
@@ -1026,9 +1026,8 @@ for the student, and training syncs the updated weights to it. Set
 
 Every optimizer step costs a generation pass, so start from a student that has
 already been SFT'd or distilled off-policy. `DEFAULT_OPD` uses a learning rate
-of 1e-6, like GRPO; values up to about 1e-5 are common for full fine-tuning.
-Prompt-only data has no completions to score, so `eval_strategy` defaults to
-`"no"`; track progress with `evals:` benchmarks.
+of 1e-6, like GRPO. Prompt-only data has no completions to score, so
+`eval_strategy` defaults to `"no"`; track progress with `evals:` benchmarks.
 
 ## Evaluation
 
