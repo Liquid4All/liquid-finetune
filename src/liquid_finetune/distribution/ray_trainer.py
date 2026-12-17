@@ -54,6 +54,7 @@ from liquid_finetune.rl.judge import (
 )
 from liquid_finetune.training import (
     PRETOKENIZED_TRAINING_TYPES,
+    ROLLOUT_TRAINING_TYPES,
     TRAINING_DATASETS_TO_SPLIT,
     TRAINING_LOOPS,
 )
@@ -61,6 +62,12 @@ from liquid_finetune.training.utils.logging import print_next_steps_panel
 
 
 logger = logging.getLogger(__name__)
+
+_ACCELERATOR_VISIBILITY_ENV_VARS = (
+    "CUDA_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+)
 
 
 class _ColocatedVLLMTorchBackend(_TorchBackend):
@@ -86,7 +93,30 @@ class _ColocatedVLLMTorchConfig(TorchConfig):
 
 
 def ray_trainer(job_config: dict) -> None:
-    """Driver entrypoint: prepare Ray/Data, then launch the per-worker train loop."""
+    """Run one Ray job without leaking its processes or GPU visibility."""
+    original_visibility = {
+        key: os.environ.get(key) for key in _ACCELERATOR_VISIBILITY_ENV_VARS
+    }
+    server_handles = []
+    try:
+        return _run_ray_trainer(job_config, server_handles)
+    finally:
+        try:
+            for handle in reversed(server_handles):
+                handle.stop()
+        finally:
+            try:
+                ray.shutdown()
+            finally:
+                for key, value in original_visibility.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
+
+def _run_ray_trainer(job_config: dict, server_handles: list) -> None:
+    """Prepare Ray/Data, then launch the per-worker train loop."""
     # ==== 1. Resolve runtime ====
     # Pick the train loop, connect to local/external Ray, and decide worker count.
     training_type = job_config["training_type"]
@@ -107,14 +137,12 @@ def ray_trainer(job_config: dict) -> None:
     normalize_visible_devices()
     local_num_gpus = cuda.device_count()
     training_config = job_config["training_config"]
-    is_grpo = training_type in ("grpo", "vlm_grpo")
+    uses_rollouts = training_type in ROLLOUT_TRAINING_TYPES
     grpo_rollout_cfg = job_config.get("grpo_rollout") or {}
     rewards_cfg = job_config.get("rewards")
     judge_cfg = get_judge_config(rewards_cfg)
     rollout_plan = None
-    server_handles = []
-
-    if is_grpo:
+    if uses_rollouts:
         rollout_plan = resolve_vllm_rollout_plan(
             local_num_gpus,
             grpo_rollout_cfg,
@@ -126,7 +154,7 @@ def ray_trainer(job_config: dict) -> None:
         if rollout_plan.uses_custom_training_visibility:
             if ray.is_initialized():
                 raise RuntimeError(
-                    "GRPO vLLM GPU splitting must be resolved before Ray starts. "
+                    "vLLM rollout GPU splitting must be resolved before Ray starts. "
                     "Run this job in a fresh process or use an externally managed "
                     "vLLM server."
                 )
@@ -316,7 +344,7 @@ def ray_trainer(job_config: dict) -> None:
         )
 
     resources_per_worker = None
-    if is_grpo and rollout_plan is not None and not connect_existing_cluster:
+    if uses_rollouts and rollout_plan is not None and not connect_existing_cluster:
         num_workers = rollout_plan.num_training_workers
         resources_per_worker = rollout_plan.resources_per_worker
 
@@ -387,7 +415,7 @@ def ray_trainer(job_config: dict) -> None:
     # Each Ray worker runs TRAINING_LOOPS[training_type] with NCCL initialized by
     # Ray Train. Model loading, FSDP/EP wrapping, training, and saves happen there.
     uses_colocated_vllm = (
-        is_grpo
+        uses_rollouts
         and training_config.get("use_vllm", True)
         and training_config.get("vllm_mode", "colocate") == "colocate"
     )
@@ -404,19 +432,7 @@ def ray_trainer(job_config: dict) -> None:
 
     print("[ray-trainer] TorchTrainer constructed; starting fit", flush=True)
 
-    result = None
-    try:
-        result = trainer.fit()
-    finally:
-        for handle in reversed(server_handles):
-            handle.stop()
-
-        # Ensure failed pytest cases and repeated in-process launches do not
-        # inherit a stale local Ray runtime from the previous training attempt.
-        try:
-            ray.shutdown()
-        except Exception:
-            pass
+    result = trainer.fit()
 
     result = hydrate_missing_ray_metrics(result, output_dir)
 
