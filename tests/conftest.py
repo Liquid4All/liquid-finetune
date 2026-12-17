@@ -11,7 +11,9 @@ import yaml
 from liquid_finetune import LIQUID_FINETUNE_DIR
 
 # === Ray temp dir ===
-_RAY_TMPDIR = pathlib.Path(f"/tmp/{os.environ.get('USER', 'default')}/ray")
+_RAY_TMPDIR = pathlib.Path(
+    os.environ.get("RAY_TMPDIR", f"/tmp/{os.environ.get('USER', 'default')}/ray")
+)
 _RAY_TMPDIR.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("RAY_TMPDIR", str(_RAY_TMPDIR))
 
@@ -469,3 +471,19 @@ def assert_checkpoints_exist(output_dir: pathlib.Path):
         f"No checkpoint directories found under {output_dir}. "
         f"Contents: {[p.name for p in output_dir.rglob('*') if p.is_dir()]}"
     )
+
+
+def load_checkpoint_tensor(model_dir: pathlib.Path, name: str) -> torch.Tensor:
+    """Load one tensor from an unsharded or sharded safetensors checkpoint."""
+    import json
+
+    from safetensors import safe_open
+
+    index_path = model_dir / "model.safetensors.index.json"
+    shard = (
+        json.loads(index_path.read_text())["weight_map"][name]
+        if index_path.exists()
+        else "model.safetensors"
+    )
+    with safe_open(model_dir / shard, framework="pt", device="cpu") as handle:
+        return handle.get_tensor(name)

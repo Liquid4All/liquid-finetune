@@ -1,10 +1,14 @@
+import shutil
+
 import pytest
+import torch
 
 from conftest import (
     assert_checkpoints_exist,
     assert_hf_export_reloads_and_generates,
     assert_local_model_saved,
     assert_training_result,
+    load_checkpoint_tensor,
     requires_gpu,
     requires_single_gpu,
     run_local_e2e_training,
@@ -55,6 +59,54 @@ class TestLFM3VL:
             image_path=str(tmp_path / "images" / "img0.png"),
         )
 
+    @requires_gpu
+    def test_mtp_job_trains_heads_and_preserves_backbone(
+        self, e2e_output_dir, tmp_path
+    ):
+        config_path = _write_vlm_sft_config(
+            tmp_path,
+            "e2e_vlm_full.yaml",
+            model_name="LiquidAI/LFM3-VL-2B",
+            save_checkpoints=True,
+            mtp=True,
+        )
+        result = run_e2e_training(config_path, e2e_output_dir)
+        # A newly initialized 128k-vocabulary draft head starts high; this short
+        # run must stay finite and learn, while the tensor checks below prove the
+        # update is isolated to the MTP module.
+        assert_training_result(result, max_eval_loss=50.0)
+        assert_checkpoints_exist(e2e_output_dir)
+
+        starts = sorted(e2e_output_dir.rglob("mtp_start"))
+        assert len(starts) == 1
+        start = starts[0]
+        exports = sorted(
+            config.parent
+            for config in e2e_output_dir.rglob("config.json")
+            if config.parent != start
+            if (config.parent / "model.safetensors").exists()
+            or (config.parent / "model.safetensors.index.json").exists()
+        )
+        assert exports
+        exported = exports[-1]
+        backbone_name = "model.language_model.layers.0.operator_norm.weight"
+        torch.testing.assert_close(
+            load_checkpoint_tensor(exported, backbone_name),
+            load_checkpoint_tensor(start, backbone_name),
+            rtol=0,
+            atol=0,
+        )
+        assert not torch.equal(
+            load_checkpoint_tensor(exported, "mtp.fc.weight"),
+            load_checkpoint_tensor(start, "mtp.fc.weight"),
+        )
+        shutil.rmtree(start)
+        assert_hf_export_reloads_and_generates(
+            e2e_output_dir,
+            modality="vlm",
+            image_path=str(tmp_path / "images" / "img0.png"),
+        )
+
 
 # === VLM SFT full fine-tune ===
 
@@ -79,6 +131,7 @@ def _write_vlm_sft_config(
     string_assistant=False,
     model_name=None,
     save_checkpoints=False,
+    mtp=False,
 ):
     """Create a self-contained VLM SFT fixture from a shipped config."""
     import json
@@ -143,6 +196,10 @@ def _write_vlm_sft_config(
         )
     if save_checkpoints:
         config["training_config"]["save_strategy"] = "epoch"
+    if mtp:
+        config["project_name"] = "e2e_lfm3_vlm_mtp"
+        config["mtp"] = {"num_draft_tokens": 1, "objective": "hard"}
+        config["training_config"]["assistant_only_loss"] = True
     if string_assistant:
         config["project_name"] = "e2e_vlm_string"
         config["training_config"]["gradient_checkpointing"] = True
