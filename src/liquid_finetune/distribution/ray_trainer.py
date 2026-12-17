@@ -63,6 +63,12 @@ from liquid_finetune.training.utils.logging import print_next_steps_panel
 
 logger = logging.getLogger(__name__)
 
+_ACCELERATOR_VISIBILITY_ENV_VARS = (
+    "CUDA_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+)
+
 
 class _ColocatedVLLMTorchBackend(_TorchBackend):
     """Tolerate vLLM releasing Ray's externally-owned process group first."""
@@ -87,7 +93,30 @@ class _ColocatedVLLMTorchConfig(TorchConfig):
 
 
 def ray_trainer(job_config: dict) -> None:
-    """Driver entrypoint: prepare Ray/Data, then launch the per-worker train loop."""
+    """Run one Ray job without leaking its processes or GPU visibility."""
+    original_visibility = {
+        key: os.environ.get(key) for key in _ACCELERATOR_VISIBILITY_ENV_VARS
+    }
+    server_handles = []
+    try:
+        return _run_ray_trainer(job_config, server_handles)
+    finally:
+        try:
+            for handle in reversed(server_handles):
+                handle.stop()
+        finally:
+            try:
+                ray.shutdown()
+            finally:
+                for key, value in original_visibility.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
+
+def _run_ray_trainer(job_config: dict, server_handles: list) -> None:
+    """Prepare Ray/Data, then launch the per-worker train loop."""
     # ==== 1. Resolve runtime ====
     # Pick the train loop, connect to local/external Ray, and decide worker count.
     training_type = job_config["training_type"]
@@ -113,8 +142,6 @@ def ray_trainer(job_config: dict) -> None:
     rewards_cfg = job_config.get("rewards")
     judge_cfg = get_judge_config(rewards_cfg)
     rollout_plan = None
-    server_handles = []
-
     if uses_rollouts:
         rollout_plan = resolve_vllm_rollout_plan(
             local_num_gpus,
@@ -405,19 +432,7 @@ def ray_trainer(job_config: dict) -> None:
 
     print("[ray-trainer] TorchTrainer constructed; starting fit", flush=True)
 
-    result = None
-    try:
-        result = trainer.fit()
-    finally:
-        for handle in reversed(server_handles):
-            handle.stop()
-
-        # Ensure failed pytest cases and repeated in-process launches do not
-        # inherit a stale local Ray runtime from the previous training attempt.
-        try:
-            ray.shutdown()
-        except Exception:
-            pass
+    result = trainer.fit()
 
     result = hydrate_missing_ray_metrics(result, output_dir)
 
