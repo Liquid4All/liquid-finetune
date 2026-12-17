@@ -241,6 +241,28 @@ def test_full_vocabulary_loss_matches_gkd_trainer(tmp_path, beta):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("loss_top_k", [None, 4], ids=["full", "top-k"])
+def test_entirely_masked_batch_has_zero_loss(tmp_path, loss_top_k):
+    trainer = _trainer(tmp_path, loss_top_k=loss_top_k)
+    rows = [
+        {"input_ids": [BOS, 4, 5, EOS], "assistant_masks": [0, 0, 0, 0]},
+        {"input_ids": [BOS, 6, EOS], "assistant_masks": [0, 0, 0]},
+    ]
+    batch = trainer._prepare_inputs(trainer.data_collator(rows))
+    loss = trainer.compute_loss(
+        trainer.model,
+        batch,
+        num_items_in_batch=torch.tensor(0),
+    )
+
+    assert loss.item() == 0.0
+    loss.backward()
+    assert all(
+        parameter.grad is None or torch.count_nonzero(parameter.grad) == 0
+        for parameter in trainer.model.parameters()
+    )
+
+
 @pytest.mark.parametrize(
     "config",
     [

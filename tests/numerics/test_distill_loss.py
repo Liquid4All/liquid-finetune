@@ -216,6 +216,23 @@ def test_ignored_positions_do_not_contribute():
     )
 
 
+def test_entirely_masked_batch_has_zero_loss_with_global_normalization():
+    student, teacher, labels = _inputs()
+    labels.fill_(IGNORE_INDEX)
+    loss = topk_generalized_jsd_loss(
+        student,
+        teacher,
+        labels,
+        beta=0.5,
+        top_k=4,
+        num_items_in_batch=torch.tensor(0),
+    )
+
+    assert loss.item() == 0.0
+    loss.backward()
+    assert torch.count_nonzero(student.grad) == 0
+
+
 def test_vocab_size_ignores_padded_logit_columns():
     student, teacher, labels = _inputs()
     padded_teacher = torch.cat(

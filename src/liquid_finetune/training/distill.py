@@ -25,6 +25,7 @@ from liquid_finetune.training.sft import LFMDataCollatorForLanguageModeling
 from liquid_finetune.training.utils.config_filter import filter_runtime_config_kwargs
 from liquid_finetune.training.utils.distillation import (
     IGNORE_INDEX,
+    clamp_num_items,
     freeze_teacher_model,
     prepare_fsdp_teacher,
     report_vocab_size,
@@ -171,6 +172,7 @@ class LFMDistillTrainer(RayDataLoaderMixin, GKDTrainer):
     def compute_loss(
         self, model, inputs, return_outputs=False, num_items_in_batch=None
     ):
+        num_items_in_batch = clamp_num_items(num_items_in_batch)
         if self.use_liger_gkd_loss:
             result = super().compute_loss(
                 model, inputs, return_outputs, num_items_in_batch

@@ -43,6 +43,17 @@ def _chunks(num_rows: int, vocab_size: int):
         yield slice(start, min(start + step, num_rows))
 
 
+def clamp_num_items(
+    num_items_in_batch: torch.Tensor | int | None,
+) -> torch.Tensor | int | None:
+    """Keep an entirely masked batch differentiable instead of dividing by zero."""
+    if isinstance(num_items_in_batch, torch.Tensor):
+        return num_items_in_batch.clamp_min(1)
+    if num_items_in_batch is not None:
+        return max(num_items_in_batch, 1)
+    return None
+
+
 def _log_partition(
     logits: torch.Tensor,
     batch_index: torch.Tensor,
@@ -341,6 +352,7 @@ def topk_generalized_jsd_loss(
 
     if num_items_in_batch is not None:
         total = divergence.sum()
+        num_items_in_batch = clamp_num_items(num_items_in_batch)
         if isinstance(num_items_in_batch, torch.Tensor):
             num_items_in_batch = num_items_in_batch.to(total.device)
         return total / num_items_in_batch
