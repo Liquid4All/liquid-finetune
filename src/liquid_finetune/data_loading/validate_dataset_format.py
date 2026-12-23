@@ -786,7 +786,7 @@ def normalize_columns(dataset_type: str, image_root: str | None = None):
                 return row
             prompt_turns, assistant_text = _split_messages(messages)
             row["prompt"] = prompt_turns or messages
-            if assistant_text is not None and not row.get("solution"):
+            if assistant_text is not None and row.get("solution") is None:
                 row["solution"] = assistant_text
 
         if row.get("prompt") is None:
@@ -851,7 +851,7 @@ def normalize_columns(dataset_type: str, image_root: str | None = None):
                 return row
             prompt_turns, assistant_text = _split_messages(messages)
             row["prompt"] = prompt_turns or messages
-            if assistant_text is not None and not row.get("solution"):
+            if assistant_text is not None and row.get("solution") is None:
                 row["solution"] = assistant_text
 
         if "prompt" not in row:
