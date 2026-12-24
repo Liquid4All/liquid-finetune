@@ -33,7 +33,8 @@ def _extract_answer(text: str) -> str | None:
     matches = _GSM8K_MARKER.findall(tail)
     if matches:
         return _normalize_number(matches[-1])
-    matches = _ANY_NUMBER.findall(tail)
+    # Skip digit-free matches such as a sentence-ending "." or ",".
+    matches = [m for m in _ANY_NUMBER.findall(tail) if re.search(r"\d", m)]
     if matches:
         return _normalize_number(matches[-1])
     return None
