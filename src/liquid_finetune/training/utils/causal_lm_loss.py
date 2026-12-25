@@ -6,6 +6,8 @@ from types import MethodType
 import torch
 import torch.nn as nn
 
+from liquid_finetune.training.utils.distillation import clamp_num_items
+
 logger = logging.getLogger(__name__)
 
 
@@ -116,6 +118,7 @@ def chunked_causal_lm_loss(
 
     total_loss = flat_logits.new_zeros(())
     total_items = flat_logits.new_zeros((), dtype=torch.long)
+    has_targets = False
 
     for start in range(0, flat_logits.shape[0], chunk_size):
         end = min(start + chunk_size, flat_logits.shape[0])
@@ -124,12 +127,19 @@ def chunked_causal_lm_loss(
         if not torch.any(valid):
             continue
 
+        has_targets = True
         total_loss = total_loss + nn.functional.cross_entropy(
             flat_logits[start:end][valid].float(),
             labels_chunk[valid],
             reduction="sum",
         )
         total_items = total_items + valid.sum()
+
+    if not has_targets:
+        # Truncation can remove every target. Keep backward connected without
+        # reading any ignored logits, even if the global count is also zero.
+        total_loss = flat_logits[:0].sum()
+        num_items_in_batch = clamp_num_items(num_items_in_batch)
 
     num_items_in_batch = _move_num_items_to_device(num_items_in_batch, total_loss)
     if num_items_in_batch is not None:
@@ -156,6 +166,7 @@ def linear_chunked_causal_lm_loss(
 
     total_loss = flat_hidden.new_zeros(())
     total_items = flat_hidden.new_zeros((), dtype=torch.long)
+    has_targets = False
 
     for start in range(0, flat_hidden.shape[0], chunk_size):
         end = min(start + chunk_size, flat_hidden.shape[0])
@@ -164,6 +175,7 @@ def linear_chunked_causal_lm_loss(
         if not torch.any(valid):
             continue
 
+        has_targets = True
         total_loss = total_loss + _linear_cross_entropy_sum(
             flat_hidden[start:end][valid],
             lm_head_weight,
@@ -172,6 +184,13 @@ def linear_chunked_causal_lm_loss(
             backend=backend,
         )
         total_items = total_items + valid.sum()
+
+    if not has_targets:
+        # The empty projection gives both the backbone and LM head zero gradients.
+        total_loss = nn.functional.linear(
+            flat_hidden[:0], lm_head_weight, lm_head_bias
+        ).sum()
+        num_items_in_batch = clamp_num_items(num_items_in_batch)
 
     num_items_in_batch = _move_num_items_to_device(num_items_in_batch, total_loss)
     if num_items_in_batch is not None:

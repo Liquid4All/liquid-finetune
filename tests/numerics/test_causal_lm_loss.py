@@ -1,3 +1,4 @@
+import pytest
 import torch
 import torch.nn as nn
 
@@ -82,6 +83,29 @@ def _reference_sum_ce(model: _FakeCausalLM, input_ids, labels) -> torch.Tensor:
 def _local_valid_tokens(labels: torch.Tensor) -> torch.Tensor:
     shift_labels = nn.functional.pad(labels, (0, 1), value=IGNORE_INDEX)[..., 1:]
     return (shift_labels != IGNORE_INDEX).sum()
+
+
+@pytest.mark.parametrize("training", [True, False], ids=["linear", "logits"])
+@pytest.mark.parametrize("num_items", [None, 0, 7])
+def test_empty_causal_targets_allow_backward(training, num_items):
+    """Truncation can leave this microbatch without any assistant targets."""
+    model = _FakeCausalLM()
+    model.lm_head = nn.Linear(HIDDEN_SIZE, VOCAB_SIZE, bias=True)
+    install_memory_efficient_causal_lm_loss(model)
+    model.train(training)
+    input_ids, labels = _make_batch()
+    labels[:, 1:] = IGNORE_INDEX
+
+    loss = model(
+        input_ids=input_ids,
+        labels=labels,
+        num_items_in_batch=None if num_items is None else torch.tensor(num_items),
+    )["loss"]
+
+    assert loss.item() == 0
+    loss.backward()
+    for param in model.parameters():
+        torch.testing.assert_close(param.grad, torch.zeros_like(param))
 
 
 def test_eval_forward_normalizes_by_global_token_count():
